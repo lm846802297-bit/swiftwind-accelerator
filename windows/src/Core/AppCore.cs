@@ -1,0 +1,814 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Huayi.Core
+{
+    public sealed class AppController
+    {
+        private readonly object _gate = new object();
+        private readonly Timer _timer;
+        private int _tick;
+        private int _busy;
+        private int _heartbeatBusy;
+        private int _probeCancel;
+        private DateTime _lastHeartbeat = DateTime.MinValue;
+        private int _heartbeatFailures;
+
+        public List<Node> Nodes = new List<Node>();
+        public string SelectedId;
+        public bool SmartMode = true;
+        public bool AutoSwitch = true;
+
+        public TunnelPhase Phase = TunnelPhase.Down;
+        public string Headline = "未连接";
+        public string Subline = "点击上方按钮，开启安全加速";
+        public string BusyText;
+        public DateTime ConnectedAt = DateTime.MinValue;
+        public long Rx;
+        public long Tx;
+        public long _rxBase;
+        public long _txBase;
+        public Node ActiveNode;
+        public string LastError;
+        public string ProbeText;
+        public bool Probing;
+        public int ProbeDone;
+        public int ProbeTotal;
+        public string KernelStatus;
+
+        public event Action Changed;
+
+        /// <summary>视图请求切页，由 MainForm 订阅。</summary>
+        public event Action<string> NavigateRequested;
+
+        public void RequestNavigate(string page)
+        {
+            var handler = NavigateRequested;
+            if (handler != null) handler(page);
+        }
+
+        public void SetSmartMode(bool smart)
+        {
+            if (SmartMode == smart) return;
+            SmartMode = smart;
+            Save();
+            Notify();
+            if (Phase == TunnelPhase.Up)
+            {
+                Subline = "连接方式已切换，正在按新规则重连…";
+                Notify();
+                Reconnect();
+            }
+        }
+
+        public void Reconnect()
+        {
+            Task.Run(() =>
+            {
+                try { Tunnel.Uninstall(); } catch { }
+                Phase = TunnelPhase.Down;
+                ConnectAsync();
+            });
+        }
+
+        public AppController()
+        {
+            _timer = new Timer(OnTick, null, 1000, 1000);
+            KernelStatus = Tunnel.KernelInstalled ? "已安装" : "未安装";
+        }
+
+        public bool Busy { get { return Volatile.Read(ref _busy) != 0; } }
+
+        public Node Selected
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    if (SelectedId != null)
+                    {
+                        var found = Nodes.FirstOrDefault(n => n.Id == SelectedId);
+                        if (found != null) return found;
+                    }
+                    return Nodes.FirstOrDefault();
+                }
+            }
+        }
+
+        public void Notify()
+        {
+            var handler = Changed;
+            if (handler != null) handler();
+        }
+
+        public void SetStatus(string headline, string subline)
+        {
+            Headline = headline;
+            Subline = subline;
+            Notify();
+        }
+
+        // ---------------- 节点 ----------------
+
+        public void Load()
+        {
+            try
+            {
+                var state = Store.Load();
+                if (state != null)
+                {
+                    Nodes = state.Nodes ?? new List<Node>();
+                    SelectedId = state.SelectedId;
+                    SmartMode = state.SmartMode;
+                    AutoSwitch = state.AutoSwitch;
+                    Log.Info("载入 " + Nodes.Count + " 个节点");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error("载入状态失败", ex);
+            }
+            Notify();
+        }
+
+        public void Save()
+        {
+            try
+            {
+                Store.Save(this);
+            }
+            catch (Exception ex)
+            {
+                Log.Error("保存状态失败", ex);
+            }
+        }
+
+        public void EnsureNodesAsync()
+        {
+            lock (_gate)
+            {
+                if (Nodes.Count > 0) return;
+            }
+            Task.Run(() =>
+            {
+                try
+                {
+                    BusyText = "正在注册免费节点…";
+                    Notify();
+                    var account = WarpClient.Register();
+                    var nodes = WarpEndpoints.Build(account);
+                    lock (_gate)
+                    {
+                        Nodes = nodes;
+                        if (string.IsNullOrEmpty(SelectedId) || Nodes.All(n => n.Id != SelectedId))
+                            SelectedId = nodes[0].Id;
+                    }
+                    Save();
+                    BusyText = null;
+                    SetStatus(Phase == TunnelPhase.Up ? "已连接" : "未连接",
+                        Phase == TunnelPhase.Up ? Subline : "点击上方按钮，开启安全加速");
+                }
+                catch (Exception ex)
+                {
+                    BusyText = null;
+                    LastError = ex.Message;
+                    SetStatus("获取节点失败", ex.Message);
+                    Log.Error("获取节点失败", ex);
+                }
+            });
+        }
+
+        public void RefreshNodesAsync()
+        {
+            Task.Run(() =>
+            {
+                try
+                {
+                    BusyText = "正在重新获取免费节点…";
+                    Notify();
+                    var account = WarpClient.Register();
+                    var fresh = WarpEndpoints.Build(account);
+                    lock (_gate)
+                    {
+                        var imported = Nodes.Where(n => n.Source == NodeSource.Import).ToList();
+                        Nodes = fresh.Concat(imported).ToList();
+                        SelectedId = fresh[0].Id;
+                    }
+                    Save();
+                    BusyText = null;
+                    ProbeText = "已获取 " + fresh.Count + " 条 WARP 线路";
+                    Notify();
+                }
+                catch (Exception ex)
+                {
+                    BusyText = null;
+                    LastError = ex.Message;
+                    ProbeText = "获取失败：" + Short(ex.Message);
+                    Notify();
+                    Log.Error("重新获取节点失败", ex);
+                }
+            });
+        }
+
+        public void SelectNode(string id)
+        {
+            lock (_gate)
+            {
+                if (Nodes.All(n => n.Id != id)) return;
+                SelectedId = id;
+            }
+            Save();
+            Notify();
+        }
+
+        public void DeleteNode(string id)
+        {
+            lock (_gate)
+            {
+                var node = Nodes.FirstOrDefault(n => n.Id == id);
+                if (node == null || node.Source != NodeSource.Import) return;
+                Nodes.Remove(node);
+                if (SelectedId == id) SelectedId = Nodes.FirstOrDefault() == null ? null : Nodes[0].Id;
+            }
+            Save();
+            Notify();
+        }
+
+        public string ImportConfig(string path)
+        {
+            var text = File.ReadAllText(path);
+            var endpoint = ConfigImporter.EndpointOf(text);
+            if (endpoint == null) return "配置文件缺少 Endpoint";
+            var node = new Node
+            {
+                Id = "import:" + Guid.NewGuid().ToString("N").Substring(0, 8),
+                Name = Path.GetFileNameWithoutExtension(path),
+                Endpoint = endpoint,
+                Source = NodeSource.Import,
+                Config = text,
+                PreserveAllowedIps = true
+            };
+            lock (_gate)
+            {
+                Nodes.Add(node);
+                SelectedId = node.Id;
+            }
+            Save();
+            Notify();
+            return null;
+        }
+
+        // ---------------- 体检 ----------------
+
+        public void ProbeAllAsync()
+        {
+            if (Interlocked.Exchange(ref _probeCancel, 1) == 1)
+            {
+                // 再次点击 = 取消
+                Interlocked.Exchange(ref _probeCancel, 0);
+                Probing = false;
+                ProbeText = "已取消体检";
+                Notify();
+                return;
+            }
+
+            List<Node> snapshot;
+            lock (_gate) snapshot = Nodes.ToList();
+            if (snapshot.Count == 0) return;
+
+            Probing = true;
+            ProbeDone = 0;
+            ProbeTotal = snapshot.Count;
+            ProbeText = "正在体检 0/" + ProbeTotal;
+
+            Task.Run(() =>
+            {
+                try
+                {
+                    foreach (var node in snapshot)
+                    {
+                        if (Volatile.Read(ref _probeCancel) != 1) break;
+                        ProbeText = "正在体检 " + (ProbeDone + 1) + "/" + ProbeTotal + " · " + node.Endpoint;
+                        Notify();
+                        Prober.Probe(node);
+                        ProbeDone++;
+                        Notify();
+                    }
+                }
+                finally
+                {
+                    Probing = false;
+                    ProspectFinish(snapshot);
+                }
+            });
+        }
+
+        private void ProspectFinish(List<Node> probed)
+        {
+            var reachable = probed.Where(n => n.Reachable).OrderByDescending(n => n.Score).ToList();
+            if (reachable.Count > 0)
+            {
+                ProbeText = "体检完成 · " + reachable.Count + "/" + probed.Count + " 条可达 · 最佳 " +
+                            reachable[0].Name + " " + reachable[0].LatencyMs + "ms";
+                if (AutoPickOnProbe && !Probing)
+                {
+                    var current = Selected;
+                    bool currentWeak = current == null || !current.Reachable ||
+                                       (current.Score >= 0 && current.Score < reachable[0].Score - 8);
+                    if (currentWeak)
+                    {
+                        SelectedId = reachable[0].Id;
+                    }
+                }
+            }
+            else
+            {
+                ProbeText = "体检完成 · 没有线路响应探测（可尝试直接连接）";
+            }
+            Save();
+            Notify();
+        }
+
+        public bool AutoPickOnProbe = true;
+
+        // ---------------- 连接 ----------------
+
+        public void Toggle()
+        {
+            if (Phase == TunnelPhase.Up || Phase == TunnelPhase.Starting) DisconnectAsync();
+            else ConnectAsync();
+        }
+
+        public void ConnectAsync()
+        {
+            if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0) return;
+            if (!Tunnel.KernelInstalled)
+            {
+                Volatile.Write(ref _busy, 0);
+                SetStatus("缺少 WireGuard 内核", "请到设置页安装内核后再连接");
+                return;
+            }
+            if (!Tunnel.IsElevated)
+            {
+                Volatile.Write(ref _busy, 0);
+                SetStatus("需要管理员权限", "点击此处以管理员身份重启");
+                return;
+            }
+
+            Phase = TunnelPhase.Starting;
+            Headline = "正在连接";
+            Subline = "建立 WireGuard 隧道…";
+            Notify();
+
+            Task.Run(() =>
+            {
+                try
+                {
+                    var chain = BuildAttemptChain();
+                    Exception last = null;
+                    int index = 0;
+                    foreach (var node in chain)
+                    {
+                        index++;
+                        if (index > 1)
+                        {
+                            Subline = "线路不可用，自动切换 " + node.Name;
+                            Notify();
+                        }
+                        try
+                        {
+                            var trace = Attempt(node);
+                            if (trace != null)
+                            {
+                                lock (_gate) { SelectedId = node.Id; }
+                                ActiveNode = node;
+                                Phase = TunnelPhase.Up;
+                                ConnectedAt = DateTime.Now;
+                                _rxBase = Rx;
+                                _txBase = Tx;
+                                _heartbeatFailures = 0;
+                                _lastHeartbeat = DateTime.Now;
+                                Trace.Apply(node, trace);
+                                Headline = "已连接";
+                                Subline = BuildConnectedSubline(node, trace);
+                                LastError = null;
+                                Save();
+                                Notify();
+                                return;
+                            }
+                            last = new InvalidOperationException("数据面校验失败");
+                        }
+                        catch (Exception ex)
+                        {
+                            last = ex;
+                            Log.Warn("连接失败 " + node.Name + " :: " + ex.Message);
+                        }
+                        try { Tunnel.Uninstall(); } catch { }
+                    }
+
+                    Phase = TunnelPhase.Down;
+                    Headline = "连接失败";
+                    Subline = last == null ? "没有可用线路" : Short(last.Message);
+                    LastError = last == null ? null : last.Message;
+                    Notify();
+                }
+                finally
+                {
+                    Volatile.Write(ref _busy, 0);
+                }
+            });
+        }
+
+        private List<Node> BuildAttemptChain()
+        {
+            var list = new List<Node>();
+            var selected = Selected;
+            if (selected != null) list.Add(selected);
+
+            var ordered = Nodes
+                .Where(n => selected == null || n.Id != selected.Id)
+                .OrderByDescending(n => n.Reachable)
+                .ThenByDescending(n => n.Score)
+                .ThenBy(n => n.LatencyMs < 0 ? int.MaxValue : n.LatencyMs)
+                .ToList();
+
+            foreach (var node in ordered)
+            {
+                if (list.Count >= 3) break;
+                list.Add(node);
+            }
+            return list;
+        }
+
+        private TraceInfo Attempt(Node node)
+        {
+            bool smart = SmartMode && !node.PreserveAllowedIps;
+            string config = Tunnel.BuildConfigForMode(node.Config, smart, node.Name);
+            if (!Tunnel.Install(config)) throw new InvalidOperationException("隧道服务未启动");
+
+            // 真实数据面校验：请求 Cloudflare trace，拿到出口 IP 与机房才认为连通。
+            DateTime deadline = DateTime.Now.AddSeconds(12);
+            Exception last = null;
+            while (DateTime.Now < deadline)
+            {
+                if (!Tunnel.ServiceRunning)
+                {
+                    Thread.Sleep(300);
+                    continue;
+                }
+                try
+                {
+                    var trace = Trace.Fetch(2500);
+                    if (trace != null && !string.IsNullOrEmpty(trace.Ip)) return trace;
+                    last = new InvalidOperationException("trace 返回为空");
+                }
+                catch (Exception ex)
+                {
+                    last = ex;
+                }
+                Thread.Sleep(400);
+            }
+            Log.Warn("数据面校验超时 " + node.Endpoint + " :: " + (last == null ? "" : last.Message));
+            return null;
+        }
+
+        private static string BuildConnectedSubline(Node node, TraceInfo trace)
+        {
+            string region = RegionMap.Describe(node.RegionCode, node.RegionDetail);
+            string place = string.IsNullOrEmpty(region) ? "出口地区未知" : region;
+            if (!string.IsNullOrEmpty(trace.Ip)) return place + " · " + trace.Ip;
+            return place;
+        }
+
+        private static string Short(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            return text.Length > 46 ? text.Substring(0, 46) + "…" : text;
+        }
+
+        public void DisconnectAsync()
+        {
+            Phase = TunnelPhase.Stopping;
+            Headline = "正在断开";
+            Subline = "正在停止隧道…";
+            Notify();
+
+            Task.Run(() =>
+            {
+                try { Tunnel.Uninstall(); }
+                catch (Exception ex) { Log.Warn("断开失败 :: " + ex.Message); }
+
+                Phase = TunnelPhase.Down;
+                ActiveNode = null;
+                ConnectedAt = DateTime.MinValue;
+                Rx = 0;
+                Tx = 0;
+                Headline = "未连接";
+                Subline = "点击上方按钮，开启安全加速";
+                Notify();
+            });
+        }
+
+        public void SyncWithSystem()
+        {
+            bool exists = Tunnel.ServiceExists;
+            if (!exists && Phase == TunnelPhase.Up)
+            {
+                Phase = TunnelPhase.Down;
+                ActiveNode = null;
+                Headline = "未连接";
+                Subline = "系统隧道已关闭";
+                Notify();
+            }
+            else if (exists && Phase == TunnelPhase.Down)
+            {
+                if (Tunnel.IsElevated)
+                {
+                    try { Tunnel.Uninstall(); } catch { }
+                    Subline = "已清理上次未关闭的隧道";
+                    Notify();
+                }
+                else
+                {
+                    Subline = "检测到残留隧道，请以管理员身份重启后清理";
+                    Notify();
+                }
+            }
+        }
+
+        // ---------------- 心跳 ----------------
+
+        private void OnTick(object state)
+        {
+            try
+            {
+                Interlocked.Increment(ref _tick);
+
+                if (Phase == TunnelPhase.Up)
+                {
+                    var stats = Tunnel.ReadStats();
+                    if (stats.Present)
+                    {
+                        Rx = stats.Received;
+                        Tx = stats.Sent;
+                    }
+                }
+
+                if (Phase == TunnelPhase.Up && (DateTime.Now - _lastHeartbeat).TotalSeconds >= 20)
+                {
+                    QueueHeartbeat();
+                }
+
+                Notify();
+            }
+            catch (Exception ex)
+            {
+                Log.Error("心跳异常", ex);
+            }
+        }
+
+        private void QueueHeartbeat()
+        {
+            if (Interlocked.CompareExchange(ref _heartbeatBusy, 1, 0) != 0) return;
+            _lastHeartbeat = DateTime.Now;
+
+            Task.Run(() =>
+            {
+                try
+                {
+                    if (Phase != TunnelPhase.Up) return;
+                    if (!Tunnel.ServiceRunning)
+                    {
+                        OnHeartbeatFailed("隧道服务已停止");
+                        return;
+                    }
+                    try
+                    {
+                        var trace = Trace.Fetch(4000);
+                        if (trace == null || string.IsNullOrEmpty(trace.Ip)) throw new InvalidOperationException("空响应");
+                        _heartbeatFailures = 0;
+                        if (ActiveNode != null)
+                        {
+                            Trace.Apply(ActiveNode, trace);
+                            Subline = BuildConnectedSubline(ActiveNode, trace);
+                            Notify();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        OnHeartbeatFailed(ex.Message);
+                    }
+                }
+                finally
+                {
+                    Volatile.Write(ref _heartbeatBusy, 0);
+                }
+            });
+        }
+
+        private void OnHeartbeatFailed(string reason)
+        {
+            _heartbeatFailures++;
+            Log.Warn("心跳失败 " + _heartbeatFailures + " :: " + reason);
+            if (_heartbeatFailures < 2) return;
+
+            _heartbeatFailures = 0;
+            string failedId = ActiveNode == null ? null : ActiveNode.Id;
+            string nextId = null;
+            lock (_gate)
+            {
+                var next = Nodes
+                    .Where(n => n.Id != failedId)
+                    .OrderByDescending(n => n.Reachable)
+                    .ThenByDescending(n => n.Score)
+                    .FirstOrDefault();
+                if (next != null) nextId = next.Id;
+            }
+
+            Log.Warn("触发自动换线 -> " + (nextId ?? "none"));
+            try { Tunnel.Uninstall(); } catch { }
+            Phase = TunnelPhase.Down;
+
+            if (nextId != null && AutoSwitch)
+            {
+                SelectedId = nextId;
+                ConnectAsync();
+            }
+            else
+            {
+                Headline = "连接中断";
+                Subline = "心跳失败：" + Short(reason);
+                Notify();
+            }
+        }
+
+        public void OnNetworkChanged()
+        {
+            if (Phase != TunnelPhase.Up) return;
+            Log.Info("检测到网络变化，2 秒后复检");
+            Task.Run(() =>
+            {
+                Thread.Sleep(2000);
+                try
+                {
+                    var trace = ActiveNode == null ? Trace.Fetch(4000) : Trace.Fetch(4000);
+                    if (trace != null && !string.IsNullOrEmpty(trace.Ip))
+                    {
+                        if (ActiveNode != null)
+                        {
+                            Trace.Apply(ActiveNode, trace);
+                            Subline = BuildConnectedSubline(ActiveNode, trace);
+                        }
+                        _heartbeatFailures = 0;
+                        Notify();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    OnHeartbeatFailed("网络切换后无响应：" + ex.Message);
+                }
+            });
+        }
+
+        public string Uptime
+        {
+            get
+            {
+                if (Phase != TunnelPhase.Up || ConnectedAt == DateTime.MinValue) return "00:00";
+                var span = DateTime.Now - ConnectedAt;
+                if (span.TotalHours >= 1) return ((int)span.TotalHours) + ":" + span.Minutes.ToString("00");
+                return span.Minutes.ToString("00") + ":" + span.Seconds.ToString("00");
+            }
+        }
+
+        public void Shutdown()
+        {
+            try { _timer.Dispose(); } catch { }
+            if (Phase == TunnelPhase.Up || Tunnel.ServiceExists)
+            {
+                try { Tunnel.Uninstall(); } catch { }
+            }
+        }
+    }
+
+    public static class ConfigImporter
+    {
+        public static string EndpointOf(string config)
+        {
+            if (string.IsNullOrEmpty(config)) return null;
+            foreach (var raw in config.Replace("\r\n", "\n").Split('\n'))
+            {
+                var line = raw.Trim();
+                if (!line.StartsWith("Endpoint", StringComparison.OrdinalIgnoreCase)) continue;
+                int eq = line.IndexOf('=');
+                if (eq < 0) continue;
+                var value = line.Substring(eq + 1).Trim();
+                if (value.Length > 0) return value;
+            }
+            return null;
+        }
+    }
+
+    public class PersistedState
+    {
+        public List<Node> Nodes;
+        public string SelectedId;
+        public bool SmartMode;
+        public bool AutoSwitch;
+    }
+
+    public static class Store
+    {
+        public static void Save(AppController controller)
+        {
+            var sb = new StringBuilder();
+            sb.Append("{\n");
+            sb.Append("  \"selectedId\": ").Append(Json.Escape(controller.SelectedId)).Append(",\n");
+            sb.Append("  \"smartMode\": ").Append(controller.SmartMode ? "true" : "false").Append(",\n");
+            sb.Append("  \"autoSwitch\": ").Append(controller.AutoSwitch ? "true" : "false").Append(",\n");
+            sb.Append("  \"nodes\": [\n");
+
+            List<Node> snapshot;
+            lock (controller)
+            {
+                snapshot = controller.Nodes.ToList();
+            }
+
+            for (int i = 0; i < snapshot.Count; i++)
+            {
+                var n = snapshot[i];
+                sb.Append("    {");
+                sb.Append("\"id\":").Append(Json.Escape(n.Id)).Append(',');
+                sb.Append("\"name\":").Append(Json.Escape(n.Name)).Append(',');
+                sb.Append("\"endpoint\":").Append(Json.Escape(n.Endpoint)).Append(',');
+                sb.Append("\"source\":").Append(n.Source == NodeSource.Warp ? "\"warp\"" : "\"import\"").Append(',');
+                sb.Append("\"config\":").Append(Json.Escape(n.Config)).Append(',');
+                sb.Append("\"preserve\":").Append(n.PreserveAllowedIps ? "true" : "false").Append(',');
+                sb.Append("\"regionCode\":").Append(Json.Escape(n.RegionCode)).Append(',');
+                sb.Append("\"regionDetail\":").Append(Json.Escape(n.RegionDetail)).Append(',');
+                sb.Append("\"regionAt\":").Append(n.RegionCheckedAt == DateTime.MinValue ? "0" : n.RegionCheckedAt.Ticks.ToString()).Append(',');
+                sb.Append("\"probeAt\":").Append(n.ProbedAt == DateTime.MinValue ? "0" : n.ProbedAt.Ticks.ToString()).Append(',');
+                sb.Append("\"latency\":").Append(n.LatencyMs).Append(',');
+                sb.Append("\"jitter\":").Append(n.JitterMs).Append(',');
+                sb.Append("\"score\":").Append(n.Score).Append(',');
+                sb.Append("\"reachable\":").Append(n.Reachable ? "true" : "false");
+                sb.Append("}");
+                if (i < snapshot.Count - 1) sb.Append(',');
+                sb.Append('\n');
+            }
+
+            sb.Append("  ]\n}\n");
+            File.WriteAllText(Paths.StatePath, sb.ToString(), new UTF8Encoding(false));
+        }
+
+        public static PersistedState Load()
+        {
+            if (!File.Exists(Paths.StatePath)) return null;
+            var root = Json.ParseObject(File.ReadAllText(Paths.StatePath));
+            var state = new PersistedState
+            {
+                SelectedId = Json.Str(root, "selectedId"),
+                SmartMode = Json.Bool(root, "smartMode", true),
+                AutoSwitch = Json.Bool(root, "autoSwitch", true),
+                Nodes = new List<Node>()
+            };
+
+            var nodes = Json.ArrAt(root, "nodes");
+            if (nodes != null)
+            {
+                foreach (var item in nodes)
+                {
+                    var obj = item as Dictionary<string, object>;
+                    if (obj == null) continue;
+                    var node = new Node
+                    {
+                        Id = Json.Str(obj, "id"),
+                        Name = Json.Str(obj, "name"),
+                        Endpoint = Json.Str(obj, "endpoint"),
+                        Config = Json.Str(obj, "config"),
+                        PreserveAllowedIps = Json.Bool(obj, "preserve", false),
+                        RegionCode = Json.Str(obj, "regionCode"),
+                        RegionDetail = Json.Str(obj, "regionDetail"),
+                        LatencyMs = Json.Int(obj, "latency", -1),
+                        JitterMs = Json.Int(obj, "jitter", 0),
+                        Score = Json.Int(obj, "score", -1),
+                        Reachable = Json.Bool(obj, "reachable", false)
+                    };
+                    node.Source = Json.Str(obj, "source") == "import" ? NodeSource.Import : NodeSource.Warp;
+                    long ticks = Json.Int(obj, "probeAt", 0);
+                    if (ticks > 0) node.ProbedAt = new DateTime(ticks);
+                    ticks = Json.Int(obj, "regionAt", 0);
+                    if (ticks > 0) node.RegionCheckedAt = new DateTime(ticks);
+                    if (string.IsNullOrEmpty(node.Id) || string.IsNullOrEmpty(node.Config)) continue;
+                    state.Nodes.Add(node);
+                }
+            }
+            return state;
+        }
+    }
+}
