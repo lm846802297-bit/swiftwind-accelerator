@@ -262,8 +262,20 @@ namespace Huayi.Core
             return fallback;
         }
 
-        public static bool Bool(Dictionary<string, object> obj, string key, bool fallback)
+        /// <summary>DateTime.Ticks 这类大整数必须走 long，用 Int 会被截断成 int。</summary>
+        public static long Long(Dictionary<string, object> obj, string key, long fallback)
         {
+            if (obj == null) return fallback;
+            object value;
+            if (!obj.TryGetValue(key, out value) || value == null) return fallback;
+            if (value is long) return (long)value;
+            if (value is double) return (long)(double)value;
+            long parsed;
+            if (value is string && long.TryParse((string)value, out parsed)) return parsed;
+            return fallback;
+        }
+
+        public static bool Bool(Dictionary<string, object> obj, string key, bool fallback)        {
             if (obj == null) return fallback;
             object value;
             if (!obj.TryGetValue(key, out value) || value == null) return fallback;

@@ -800,10 +800,10 @@ namespace Huayi.Core
                         Reachable = Json.Bool(obj, "reachable", false)
                     };
                     node.Source = Json.Str(obj, "source") == "import" ? NodeSource.Import : NodeSource.Warp;
-                    long ticks = Json.Int(obj, "probeAt", 0);
-                    if (ticks > 0) node.ProbedAt = new DateTime(ticks);
-                    ticks = Json.Int(obj, "regionAt", 0);
-                    if (ticks > 0) node.RegionCheckedAt = new DateTime(ticks);
+                    long ticks = Json.Long(obj, "probeAt", 0);
+                    if (ticks > 0 && ticks < DateTime.MaxValue.Ticks) node.ProbedAt = new DateTime(ticks);
+                    ticks = Json.Long(obj, "regionAt", 0);
+                    if (ticks > 0 && ticks < DateTime.MaxValue.Ticks) node.RegionCheckedAt = new DateTime(ticks);
                     if (string.IsNullOrEmpty(node.Id) || string.IsNullOrEmpty(node.Config)) continue;
                     state.Nodes.Add(node);
                 }
