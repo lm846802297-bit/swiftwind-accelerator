@@ -391,9 +391,33 @@ namespace Huayi.Core
 
         private static void Download(string url, string target)
         {
+            Exception first = null;
+            try
+            {
+                DownloadWith(url, target, null);
+                return;
+            }
+            catch (Exception ex)
+            {
+                first = ex;
+            }
+
+            // 直连失败时退回系统代理再试一次（部分网络只能走代理出网）
+            try
+            {
+                DownloadWith(url, target, System.Net.WebRequest.DefaultWebProxy);
+            }
+            catch
+            {
+                throw first;
+            }
+        }
+
+        private static void DownloadWith(string url, string target, System.Net.IWebProxy proxy)
+        {
             using (var client = new System.Net.WebClient())
             {
-                client.Proxy = null;
+                client.Proxy = proxy;
                 client.Headers.Add("User-Agent", "HuayiAccelerator/1.0 (Windows)");
                 client.DownloadFile(url, target);
             }
