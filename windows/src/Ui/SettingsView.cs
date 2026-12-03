@@ -68,7 +68,7 @@ namespace Huayi.Ui
             {
                 new[] { "版本", "v" + Program.Version + " · WARP 免费节点", "set.version" },
                 new[] { "数据目录", Paths.DataDir, "set.data" },
-                new[] { "运行日志", "log.txt · 本地保存，不上传", "set.log" },
+                new[] { "运行日志", "huayi.log · 本地保存，不上传", "set.log" },
                 new[] { "隐私说明", "不收集任何用户数据", "set.privacy" },
                 new[] { "项目主页", "github.com/lm846802297-bit/swiftwind-accelerator", "set.repo" }
             });
