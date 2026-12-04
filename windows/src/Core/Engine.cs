@@ -408,6 +408,8 @@ namespace Huayi.Core
         // ---------------- 免费线路（WARP over MASQUE） ----------------
 
         private static Process _usque;
+        private static Thread _watchdog;
+        private static volatile bool _watchdogStop;
 
         public static bool WarpRunning
         {
@@ -482,8 +484,22 @@ namespace Huayi.Core
             EnsureWarpAccount(null);
             StopWarp();
 
+            SpawnUsque();
+            if (!WaitPort(WarpSocksPort, 25000))
+            {
+                StopWarp();
+                throw new InvalidOperationException("免费线路启动失败（MASQUE 端口没起来）");
+            }
+            // 常驻锚点连接：usque 空闲即拆隧道，没有锚点的话每次浏览都要重新握手、并发全超时。
+            WarpAnchor.Start(WarpSocksPort);
+            StartWatchdog();
+            Log.Info("usque 已启动 port=" + WarpSocksPort + "（锚点已挂）");
+        }
+
+        private static void SpawnUsque()
+        {
             var psi = new ProcessStartInfo(UsquePath,
-                "socks -p " + WarpSocksPort + " -c \"" + UsqueConfigPath + "\"");
+                "socks --always-reconnect -k 15s -p " + WarpSocksPort + " -c \"" + UsqueConfigPath + "\"");
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
             psi.WorkingDirectory = WarpDir;
@@ -500,19 +516,133 @@ namespace Huayi.Core
             process.BeginErrorReadLine();
 
             lock (Gate) _usque = process;
+        }
 
-            if (!WaitPort(WarpSocksPort, 25000))
+        // ---------------- 隧道看门狗 ----------------
+        // 实测 WARP 的 MASQUE 会话会“静默失活”：usque 进程还在、端口还在，但隧道已经不通，
+        // 心跳 20 秒才发一次，用户会白等 40 秒。这里 10 秒打一次真实穿透，连续 2 次不通就重启 usque。
+
+        private static void StartWatchdog()
+        {
+            StopWatchdog();
+            _watchdogStop = false;
+            _watchdog = new Thread(WatchdogLoop);
+            _watchdog.IsBackground = true;
+            _watchdog.Name = "warp-watchdog";
+            _watchdog.Start();
+        }
+
+        private static void StopWatchdog()
+        {
+            _watchdogStop = true;
+            var thread = _watchdog;
+            _watchdog = null;
+            if (thread == null) return;
+            try { thread.Join(1500); } catch { }
+        }
+
+        private static void WatchdogLoop()
+        {
+            int failures = 0;
+            while (!_watchdogStop)
             {
-                StopWarp();
-                throw new InvalidOperationException("免费线路启动失败（MASQUE 端口没起来）");
+                for (int i = 0; i < 10 && !_watchdogStop; i++) Thread.Sleep(1000);
+                if (_watchdogStop) break;
+                if (!WarpRunning) continue;
+
+                if (SocksTunnelAlive(WarpSocksPort, 4000))
+                {
+                    failures = 0;
+                    continue;
+                }
+
+                failures++;
+                Log.Warn("免费线路探活失败 " + failures + "/2");
+                if (failures < 2) continue;
+
+                failures = 0;
+                try { RestartUsque(); }
+                catch (Exception ex) { Log.Warn("重启免费线路失败 :: " + ex.Message); }
             }
-            // 常驻锚点连接：usque 空闲即拆隧道，没有锚点的话每次浏览都要重新握手、并发全超时。
+        }
+
+        /// <summary>真正穿一次 SOCKS5（CONNECT + HTTP 请求），能拿到响应才算隧道活着。</summary>
+        private static bool SocksTunnelAlive(int port, int timeoutMs)
+        {
+            try
+            {
+                using (var tcp = new System.Net.Sockets.TcpClient())
+                {
+                    var connect = tcp.ConnectAsync("127.0.0.1", port);
+                    if (!connect.Wait(timeoutMs) || !tcp.Connected) return false;
+
+                    tcp.ReceiveTimeout = timeoutMs;
+                    tcp.SendTimeout = timeoutMs;
+                    var stream = tcp.GetStream();
+
+                    stream.Write(new byte[] { 5, 1, 0 }, 0, 3);
+                    var greet = new byte[2];
+                    if (stream.Read(greet, 0, 2) != 2 || greet[0] != 5) return false;
+
+                    byte[] host = Encoding.ASCII.GetBytes("cp.cloudflare.com");
+                    var req = new byte[5 + host.Length + 2];
+                    req[0] = 5; req[1] = 1; req[2] = 0; req[3] = 3; req[4] = (byte)host.Length;
+                    Buffer.BlockCopy(host, 0, req, 5, host.Length);
+                    req[5 + host.Length] = 0;
+                    req[6 + host.Length] = 80;
+                    stream.Write(req, 0, req.Length);
+
+                    var head = new byte[4];
+                    if (stream.Read(head, 0, 4) != 4 || head[0] != 5 || head[1] != 0) return false;
+                    int skip = head[3] == 1 ? 4 : head[3] == 4 ? 16 : 1;
+                    var rest = new byte[Math.Max(skip, 1)];
+                    stream.Read(rest, 0, rest.Length);
+                    if (head[3] == 3) stream.Read(new byte[rest[0]], 0, rest[0]);
+                    stream.Read(new byte[2], 0, 2);
+
+                    var payload = Encoding.ASCII.GetBytes(
+                        "GET /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\nConnection: close\r\n\r\n");
+                    stream.Write(payload, 0, payload.Length);
+                    var buf = new byte[64];
+                    return stream.Read(buf, 0, buf.Length) > 0;
+                }
+            }
+            catch { return false; }
+        }
+
+        /// <summary>就地重启 usque（不经过 StopWarp，避免看门狗线程 join 自己）。</summary>
+        private static void RestartUsque()
+        {
+            Log.Warn("免费线路隧道失活，正在重启 usque…");
+            Process process;
+            lock (Gate)
+            {
+                process = _usque;
+                _usque = null;
+            }
+            try
+            {
+                if (process != null && !process.HasExited)
+                {
+                    process.Kill();
+                    process.WaitForExit(4000);
+                }
+            }
+            catch { }
+
+            SpawnUsque();
+            if (!WaitPort(WarpSocksPort, 20000))
+            {
+                Log.Warn("usque 重启后端口未就绪");
+                return;
+            }
             WarpAnchor.Start(WarpSocksPort);
-            Log.Info("usque 已启动 port=" + WarpSocksPort + "（锚点已挂）");
+            Log.Info("usque 已重启 port=" + WarpSocksPort);
         }
 
         public static void StopWarp()
         {
+            try { StopWatchdog(); } catch { }
             Process process;
             lock (Gate)
             {
