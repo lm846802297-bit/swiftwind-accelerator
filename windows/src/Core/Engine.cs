@@ -1,0 +1,724 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Net;
+using System.Text;
+using System.Threading;
+
+namespace Huayi.Core
+{
+    /// <summary>
+    /// mihomo 内核的下载、启动与 API 封装。
+    /// WARP 的 WireGuard 入口在国内被整段阻断（2026-12-04 实测五个入口全部 0 字节回包），
+    /// 所以连接层换成 mihomo：订阅节点 + TUN，国内网络可用。
+    /// </summary>
+    public static class Engine
+    {
+        public const int ApiPort = 9097;
+        public const string GroupName = "节点选择";
+        public const string AutoGroupName = "自动选择";
+
+        public static string Dir
+        {
+            get
+            {
+                var dir = Path.Combine(Paths.DataDir, "mihomo");
+                Directory.CreateDirectory(dir);
+                return dir;
+            }
+        }
+
+        public static string CorePath { get { return Path.Combine(Dir, "mihomo.exe"); } }
+        public static string WintunPath { get { return Path.Combine(Dir, "wintun.dll"); } }
+        public static string ConfigPath { get { return Path.Combine(Dir, "config.yaml"); } }
+        public static string SubPath { get { return Path.Combine(Dir, "sub.yaml"); } }
+        public static string GeoPath { get { return Path.Combine(Dir, "geoip.metadb"); } }
+        public static string CoreLogPath { get { return Path.Combine(Dir, "core.log"); } }
+        public static string MetaPath { get { return Path.Combine(Dir, "engine.txt"); } }
+
+        public static bool Installed { get { return File.Exists(CorePath) && File.Exists(WintunPath); } }
+        public static bool IsElevated { get { return Tunnel.IsElevated; } }
+
+        private static readonly object Gate = new object();
+        private static Process _process;
+
+        public static bool Running
+        {
+            get
+            {
+                lock (Gate)
+                {
+                    try { return _process != null && !_process.HasExited; }
+                    catch { return false; }
+                }
+            }
+        }
+
+        // ---------------- 订阅 ----------------
+
+        public static string SubscriptionUrl { get; private set; }
+        public static bool SubscriptionFromFile { get; private set; }
+        public static int NodeCount { get; private set; }
+
+        public static bool HasSubscription
+        {
+            get { return !string.IsNullOrEmpty(SubscriptionUrl) && File.Exists(SubPath); }
+        }
+
+        public static void LoadMeta()
+        {
+            try
+            {
+                if (!File.Exists(MetaPath)) return;
+                var lines = File.ReadAllLines(MetaPath);
+                if (lines.Length >= 2)
+                {
+                    SubscriptionFromFile = lines[0].Trim() == "file";
+                    SubscriptionUrl = lines[1].Trim();
+                }
+                if (File.Exists(SubPath))
+                {
+                    string block = ExtractProxies(File.ReadAllText(SubPath));
+                    NodeCount = block == null ? 0 : CountNodes(block);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("读取引擎配置失败 :: " + ex.Message);
+            }
+        }
+
+        private static void SaveMeta()
+        {
+            try
+            {
+                File.WriteAllText(MetaPath,
+                    (SubscriptionFromFile ? "file" : "url") + Environment.NewLine +
+                    (SubscriptionUrl ?? "") + Environment.NewLine,
+                    new UTF8Encoding(false));
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("保存引擎配置失败 :: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// 导入订阅：http(s) 链接会先抓下来存成 sub.yaml，粘贴的 YAML 直接落盘。
+        /// 只接受 Clash 格式（含 proxies:），其他格式会明确报错而不是静默空列表。
+        /// </summary>
+        public static int ImportSubscription(string textOrUrl)
+        {
+            if (string.IsNullOrEmpty(textOrUrl)) throw new InvalidOperationException("订阅内容为空");
+            string raw = textOrUrl.Trim();
+
+            bool isUrl = raw.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                         raw.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+
+            string yaml;
+            if (isUrl)
+            {
+                yaml = NetText.Get(raw, 30000);
+            }
+            else
+            {
+                yaml = raw;
+            }
+
+            if (yaml == null || yaml.IndexOf("proxies:", StringComparison.Ordinal) < 0)
+                throw new InvalidOperationException("订阅不是 Clash 格式（缺少 proxies 段）");
+
+            Directory.CreateDirectory(Dir);
+            File.WriteAllText(SubPath, yaml, new UTF8Encoding(false));
+
+            SubscriptionUrl = raw;
+            SubscriptionFromFile = !isUrl;
+            string block = ExtractProxies(yaml);
+            if (block == null) throw new InvalidOperationException("订阅里没有可解析的 proxies 段");
+            NodeCount = CountNodes(block);
+            SaveMeta();
+
+            Log.Info("导入订阅 节点数=" + NodeCount + " 来源=" + (isUrl ? "链接" : "粘贴"));
+            return NodeCount;
+        }
+
+        /// <summary>
+        /// 只取订阅的 proxies 段原文：节点定义原样搬运，避免自己写 YAML 解析器把
+        /// 引号、emoji、转义这些东西弄坏。
+        /// </summary>
+        private static string ExtractProxies(string yaml)
+        {
+            if (string.IsNullOrEmpty(yaml)) return null;
+            var lines = yaml.Replace("\r\n", "\n").Split('\n');
+
+            int start = -1;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                var trimmed = lines[i].TrimEnd();
+                if (trimmed == "proxies:" || trimmed.StartsWith("proxies: ", StringComparison.Ordinal))
+                {
+                    start = i;
+                    break;
+                }
+            }
+            if (start < 0) return null;
+
+            var sb = new StringBuilder();
+            var first = lines[start];
+            string inline = first.Substring(first.IndexOf(':') + 1).Trim();
+            if (inline.Length > 0 && inline != "[]") sb.AppendLine(inline);
+
+            for (int i = start + 1; i < lines.Length; i++)
+            {
+                var line = lines[i];
+                if (line.Trim().Length == 0) { sb.AppendLine(); continue; }
+                char c = line[0];
+                // 顶格开始 = 换到下一个顶级键，proxies 段结束
+                if (c != ' ' && c != '\t' && c != '-') break;
+                sb.AppendLine(line);
+            }
+
+            string text = sb.ToString().TrimEnd();
+            return text.Length == 0 ? null : text;
+        }
+
+        private static int CountNodes(string proxyBlock)
+        {
+            int count = 0;
+            foreach (var line in proxyBlock.Replace("\r\n", "\n").Split('\n'))
+            {
+                if (line.TrimStart().StartsWith("- name:", StringComparison.OrdinalIgnoreCase)) count++;
+            }
+            return count;
+        }
+
+        public static void ClearSubscription()
+        {
+            try { if (File.Exists(SubPath)) File.Delete(SubPath); } catch { }
+            SubscriptionUrl = null;
+            NodeCount = 0;
+            SaveMeta();
+        }
+
+        // ---------------- 安装 ----------------
+
+        /// <summary>清掉上次异常退出留下的内核进程（只认我们自己目录里的那一份）。</summary>
+        public static void KillOrphans()
+        {
+            try
+            {
+                foreach (var process in Process.GetProcessesByName("mihomo"))
+                {
+                    try
+                    {
+                        string path = process.MainModule == null ? null : process.MainModule.FileName;
+                        if (!string.Equals(path, CorePath, StringComparison.OrdinalIgnoreCase)) continue;
+                        process.Kill();
+                        process.WaitForExit(3000);
+                        Log.Info("清理残留内核 pid=" + process.Id);
+                    }
+                    catch { }
+                    finally { try { process.Dispose(); } catch { } }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("清理残留内核失败 :: " + ex.Message);
+            }
+        }
+
+        private static readonly string[] MirrorPrefixes =
+        {
+            "",
+            "https://ghfast.top/",
+            "https://gh-proxy.com/"
+        };
+
+        public static bool TryInstall(Action<string> progress)
+        {
+            if (Installed) return true;
+            if (!IsElevated) throw new InvalidOperationException("安装内核需要管理员权限");
+
+            Directory.CreateDirectory(Dir);
+            string zip = Path.Combine(Path.GetTempPath(), "mihomo.zip");
+            string wz = Path.Combine(Path.GetTempPath(), "wintun.zip");
+
+            if (progress != null) progress("正在下载 mihomo 内核（约 21 MB）…");
+            DownloadFromMirrors(
+                "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-windows-amd64-v1.19.34.zip",
+                zip);
+
+            if (progress != null) progress("正在解压内核…");
+            ExtractSingle(zip, ".exe", CorePath);
+
+            if (!File.Exists(WintunPath))
+            {
+                if (progress != null) progress("正在下载 TUN 驱动（wintun）…");
+                DownloadFromMirrors("https://www.wintun.net/builds/wintun-0.14.1.zip", wz);
+                ExtractSingle(wz, "wintun.dll", WintunPath, "amd64");
+            }
+
+            if (progress != null) progress("正在准备分流规则库…");
+            TryInstallGeo();
+
+            try { File.Delete(zip); } catch { }
+            try { File.Delete(wz); } catch { }
+
+            Log.Info("mihomo 安装完成 core=" + Installed);
+            return Installed;
+        }
+
+        private static void TryInstallGeo()
+        {
+            if (File.Exists(GeoPath)) return;
+            try
+            {
+                DownloadFromMirrors(
+                    "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
+                    GeoPath);
+                if (new FileInfo(GeoPath).Length < 1024 * 1024)
+                {
+                    File.Delete(GeoPath);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("规则库下载失败（智能分流将退化为全局）:: " + ex.Message);
+                try { if (File.Exists(GeoPath)) File.Delete(GeoPath); } catch { }
+            }
+        }
+
+        private static void DownloadFromMirrors(string url, string target)
+        {
+            Exception last = null;
+            foreach (var prefix in MirrorPrefixes)
+            {
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    try
+                    {
+                        Download(prefix + url, target);
+                        var info = new FileInfo(target);
+                        if (info.Exists && info.Length > 100 * 1024) return;
+                    }
+                    catch (Exception ex)
+                    {
+                        last = ex;
+                        Log.Warn("下载失败 " + prefix + " :: " + ex.Message);
+                    }
+                }
+            }
+            throw new InvalidOperationException("内核下载失败：" + (last == null ? "未知错误" : last.Message), last);
+        }
+
+        private static void Download(string url, string target)
+        {
+            using (var client = new WebClient())
+            {
+                client.Proxy = null;
+                client.Headers.Add("User-Agent", "HuayiAccelerator/1.0 (Windows)");
+                client.DownloadFile(url, target);
+            }
+        }
+
+        private static void ExtractSingle(string zipPath, string match, string target, string preferFolder = null)
+        {
+            using (var archive = ZipFile.OpenRead(zipPath))
+            {
+                ZipArchiveEntry best = null;
+                foreach (var entry in archive.Entries)
+                {
+                    if (entry.FullName.IndexOf(match, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    if (preferFolder != null &&
+                        entry.FullName.IndexOf(preferFolder, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    best = entry;
+                }
+                if (best == null) throw new InvalidOperationException("压缩包里找不到 " + match);
+                if (File.Exists(target)) File.Delete(target);
+                best.ExtractToFile(target);
+            }
+        }
+
+        // ---------------- 配置 ----------------
+
+        /// <summary>
+        /// 生成 mihomo 配置。订阅统一按本地文件 provider 引用，
+        /// 节点名不写进配置，避免中文/特殊字符把 YAML 弄坏。
+        /// </summary>
+        public static void WriteConfig(bool tun, bool global, string selected)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("mixed-port: 7890");
+            sb.AppendLine("allow-lan: false");
+            sb.AppendLine("mode: " + (global ? "global" : "rule"));
+            sb.AppendLine("log-level: warning");
+            sb.AppendLine("ipv6: false");
+            sb.AppendLine("external-controller: 127.0.0.1:" + ApiPort);
+            sb.AppendLine("secret: \"" + Secret() + "\"");
+            sb.AppendLine("unified-delay: true");
+            sb.AppendLine("tcp-concurrent: true");
+            sb.AppendLine("find-process-mode: off");
+            sb.AppendLine("profile:");
+            sb.AppendLine("  store-selected: true");
+            sb.AppendLine("  store-fake-ip: false");
+            sb.AppendLine();
+            sb.AppendLine("tun:");
+            sb.AppendLine("  enable: " + (tun ? "true" : "false"));
+            sb.AppendLine("  stack: mixed");
+            sb.AppendLine("  device: Huayi");
+            sb.AppendLine("  auto-route: true");
+            sb.AppendLine("  auto-detect-interface: true");
+            sb.AppendLine("  strict-route: false");
+            sb.AppendLine("  dns-hijack:");
+            sb.AppendLine("    - any:53");
+            sb.AppendLine();
+            sb.AppendLine("dns:");
+            sb.AppendLine("  enable: true");
+            sb.AppendLine("  ipv6: false");
+            sb.AppendLine("  listen: 127.0.0.1:1053");
+            sb.AppendLine("  enhanced-mode: fake-ip");
+            sb.AppendLine("  fake-ip-range: 198.18.0.1/16");
+            sb.AppendLine("  default-nameserver:");
+            sb.AppendLine("    - 223.5.5.5");
+            sb.AppendLine("    - 119.29.29.29");
+            sb.AppendLine("  nameserver:");
+            sb.AppendLine("    - 223.5.5.5");
+            sb.AppendLine("    - 119.29.29.29");
+            sb.AppendLine("  fallback:");
+            sb.AppendLine("    - https://1.1.1.1/dns-query");
+            sb.AppendLine("    - https://dns.alidns.com/dns-query");
+            sb.AppendLine();
+            sb.AppendLine("proxy-groups:");
+            sb.AppendLine("  - name: " + GroupName);
+            sb.AppendLine("    type: select");
+            sb.AppendLine("    include-all: true");
+            sb.AppendLine("  - name: " + AutoGroupName);
+            sb.AppendLine("    type: url-test");
+            sb.AppendLine("    include-all: true");
+            sb.AppendLine("    url: http://www.gstatic.com/generate_204");
+            sb.AppendLine("    interval: 300");
+            sb.AppendLine();
+
+            string proxies = null;
+            try
+            {
+                if (File.Exists(SubPath)) proxies = ExtractProxies(File.ReadAllText(SubPath));
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("读取订阅失败 :: " + ex.Message);
+            }
+            if (string.IsNullOrEmpty(proxies))
+                throw new InvalidOperationException("订阅里没有可用节点，请重新导入");
+
+            sb.AppendLine("proxies:");
+            sb.AppendLine(proxies);
+            sb.AppendLine();
+            sb.AppendLine("rules:");
+            if (!global && File.Exists(GeoPath))
+            {
+                sb.AppendLine("  - GEOIP,CN,DIRECT,no-resolve");
+            }
+            sb.AppendLine("  - MATCH," + GroupName);
+
+            File.WriteAllText(ConfigPath, sb.ToString(), new UTF8Encoding(false));
+        }
+
+        private static string Secret()
+        {
+            string path = Path.Combine(Dir, "secret.txt");
+            try
+            {
+                if (File.Exists(path)) return File.ReadAllText(path).Trim();
+                string s = Guid.NewGuid().ToString("N");
+                File.WriteAllText(path, s, new UTF8Encoding(false));
+                return s;
+            }
+            catch
+            {
+                return "huayi";
+            }
+        }
+
+        // ---------------- 进程 ----------------
+
+        public static void Start(bool tun, bool global, string selected)
+        {
+            if (!Installed) throw new InvalidOperationException("未安装 mihomo 内核");
+            if (tun && !IsElevated) throw new InvalidOperationException("创建 TUN 需要管理员权限");
+            if (!HasSubscription) throw new InvalidOperationException("还没有导入订阅");
+
+            Stop();
+            WriteConfig(tun, global, selected);
+
+            var psi = new ProcessStartInfo(CorePath, "-d \"" + Dir + "\" -f \"" + ConfigPath + "\"");
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.WorkingDirectory = Dir;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            try { psi.EnvironmentVariables.Remove("HTTP_PROXY"); } catch { }
+            try { psi.EnvironmentVariables.Remove("HTTPS_PROXY"); } catch { }
+            try { psi.EnvironmentVariables.Remove("ALL_PROXY"); } catch { }
+
+            var process = new Process();
+            process.StartInfo = psi;
+            process.OutputDataReceived += (s, e) => AppendCoreLog(e.Data);
+            process.ErrorDataReceived += (s, e) => AppendCoreLog(e.Data);
+            process.Start();
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+
+            lock (Gate) _process = process;
+
+            if (!WaitReady(20000))
+            {
+                string tail = ReadCoreLogTail();
+                Stop();
+                throw new InvalidOperationException("内核启动失败" + (string.IsNullOrEmpty(tail) ? "" : "：" + tail));
+            }
+
+            if (!string.IsNullOrEmpty(selected))
+            {
+                try { SelectProxy(selected); } catch { }
+            }
+            Log.Info("mihomo 启动 tun=" + tun + " mode=" + (global ? "global" : "rule"));
+        }
+
+        public static void Stop()
+        {
+            Process process;
+            lock (Gate)
+            {
+                process = _process;
+                _process = null;
+            }
+            if (process == null) return;
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill();
+                    process.WaitForExit(6000);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("停止内核失败 :: " + ex.Message);
+            }
+            Log.Info("mihomo 已停止");
+        }
+
+        public static void RestartIfRunning(bool tun, bool global, string selected)
+        {
+            if (!Running) return;
+            try { Start(tun, global, selected); } catch (Exception ex) { Log.Warn("重启内核失败 :: " + ex.Message); }
+        }
+
+        private static void AppendCoreLog(string line)
+        {
+            if (string.IsNullOrEmpty(line)) return;
+            try
+            {
+                var info = new FileInfo(CoreLogPath);
+                if (info.Exists && info.Length > 512 * 1024) File.WriteAllText(CoreLogPath, "");
+                File.AppendAllText(CoreLogPath, DateTime.Now.ToString("HH:mm:ss") + "  " + line + Environment.NewLine, new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        private static string ReadCoreLogTail()
+        {
+            try
+            {
+                if (!File.Exists(CoreLogPath)) return null;
+                var lines = File.ReadAllLines(CoreLogPath);
+                int start = Math.Max(0, lines.Length - 3);
+                var sb = new StringBuilder();
+                for (int i = start; i < lines.Length; i++) sb.Append(lines[i]).Append(' ');
+                string text = sb.ToString().Trim();
+                return text.Length > 120 ? text.Substring(text.Length - 120) : text;
+            }
+            catch { return null; }
+        }
+
+        private static bool WaitReady(int timeoutMs)
+        {
+            var deadline = DateTime.Now.AddMilliseconds(timeoutMs);
+            while (DateTime.Now < deadline)
+            {
+                if (!Running) return false;
+                try
+                {
+                    string text = Api("GET", "/version", null);
+                    if (!string.IsNullOrEmpty(text)) return true;
+                }
+                catch { }
+                Thread.Sleep(300);
+            }
+            return false;
+        }
+
+        // ---------------- API ----------------
+
+        private static string Api(string method, string path, string body)
+        {
+            var request = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + ApiPort + path);
+            request.Method = method;
+            request.Proxy = null;
+            request.Timeout = 8000;
+            request.ReadWriteTimeout = 8000;
+            request.KeepAlive = false;
+            request.Headers["Authorization"] = "Bearer " + Secret();
+            if (body != null)
+            {
+                request.ContentType = "application/json";
+                var bytes = Encoding.UTF8.GetBytes(body);
+                request.ContentLength = bytes.Length;
+                using (var stream = request.GetRequestStream()) stream.Write(bytes, 0, bytes.Length);
+            }
+            using (var response = (HttpWebResponse)request.GetResponse())
+            using (var stream = response.GetResponseStream())
+            using (var reader = new StreamReader(stream, Encoding.UTF8))
+            {
+                return reader.ReadToEnd();
+            }
+        }
+
+        /// <summary>订阅里的真实节点（过滤掉选择组、直连、拒绝这些内置项）。</summary>
+        public static List<Node> ListProxies()
+        {
+            var result = new List<Node>();
+            string text = Api("GET", "/proxies", null);
+            if (string.IsNullOrEmpty(text)) return result;
+
+            var root = ParseLoose(text);
+            var proxies = root == null ? null : Json.ObjAt(root, "proxies");
+            if (proxies == null) return result;
+
+            foreach (var pair in proxies)
+            {
+                var item = pair.Value as Dictionary<string, object>;
+                if (item == null) continue;
+                string type = Json.Str(item, "type");
+                if (IsGroupType(type)) continue;
+
+                result.Add(new Node
+                {
+                    Id = "sub:" + pair.Key,
+                    Name = pair.Key,
+                    Endpoint = string.IsNullOrEmpty(type) ? "订阅节点" : "订阅 · " + type,
+                    Source = NodeSource.Subscription
+                });
+            }
+
+            result.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+            return result;
+        }
+
+        private static bool IsGroupType(string type)
+        {
+            if (string.IsNullOrEmpty(type)) return true;
+            switch (type)
+            {
+                case "Selector":
+                case "URLTest":
+                case "Fallback":
+                case "LoadBalance":
+                case "Relay":
+                case "Compatible":
+                case "Pass":
+                case "PassRule":
+                case "Reject":
+                case "RejectDrop":
+                case "Direct":
+                case "Dns":
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        /// <summary>通过内核测真实延迟；失败返回 -1。</summary>
+        public static int Delay(string nodeName, int timeoutMs)
+        {
+            if (!Running) return -1;
+            string name = nodeName.StartsWith("sub:", StringComparison.Ordinal)
+                ? nodeName.Substring(4)
+                : nodeName;
+            try
+            {
+                string path = "/proxies/" + Uri.EscapeDataString(name) +
+                              "/delay?timeout=" + timeoutMs + "&url=" +
+                              Uri.EscapeDataString("http://www.gstatic.com/generate_204");
+                string text = Api("GET", path, null);
+                var root = ParseLoose(text);
+                if (root == null) return -1;
+                long delay = Json.Long(root, "delay", -1);
+                return delay <= 0 || delay > 60000 ? -1 : (int)delay;
+            }
+            catch
+            {
+                return -1;
+            }
+        }
+
+        public static void SelectProxy(string nodeName)
+        {
+            string name = nodeName.StartsWith("sub:", StringComparison.Ordinal)
+                ? nodeName.Substring(4)
+                : nodeName;
+            string body = "{\"name\":" + Json.Escape(name) + "}";
+            Api("PUT", "/proxies/" + Uri.EscapeDataString(GroupName), body);
+        }
+
+        public static void SetMode(bool global)
+        {
+            try { Api("PATCH", "/configs", "{\"mode\":\"" + (global ? "global" : "rule") + "\"}"); }
+            catch (Exception ex) { Log.Warn("切换模式失败 :: " + ex.Message); }
+        }
+
+        /// <summary>累计上下行字节（内核启动至今）。</summary>
+        public static long[] Traffic()
+        {
+            if (!Running) return null;
+            try
+            {
+                string text = Api("GET", "/connections", null);
+                var root = ParseLoose(text);
+                if (root == null) return null;
+                return new[] { Json.Long(root, "downloadTotal", 0), Json.Long(root, "uploadTotal", 0) };
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static bool TunAdapterExists()
+        {
+            try
+            {
+                foreach (var nic in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (string.Equals(nic.Name, "Huayi", StringComparison.OrdinalIgnoreCase)) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static Dictionary<string, object> ParseLoose(string text)
+        {
+            try { return Json.ParseObject(text); }
+            catch (Exception ex)
+            {
+                Log.Warn("解析内核响应失败 :: " + ex.Message);
+                return null;
+            }
+        }
+    }
+}

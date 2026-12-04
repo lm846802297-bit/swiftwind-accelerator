@@ -9,7 +9,9 @@ namespace Huayi.Core
     public enum NodeSource
     {
         Warp,
-        Import
+        Import,
+        /// <summary>mihomo 订阅里的节点。</summary>
+        Subscription
     }
 
     public class Node

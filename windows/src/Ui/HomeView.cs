@@ -86,7 +86,7 @@ namespace Huayi.Ui
                     new RectangleF(pad, h - Theme.Px(150), w - pad * 2, Theme.Px(18)), StringAlignment.Center);
             }
 
-            Theme.Text(g, "免费节点由 Cloudflare WARP 提供 · WireGuard 加密", Theme.F(9.5f, false),
+            Theme.Text(g, "节点来自你的订阅 · mihomo 内核 · TUN 全局接管", Theme.F(9.5f, false),
                 Color.FromArgb(0x88, 0xB8, 0x9B, 0xAD),
                 new RectangleF(pad, h - Theme.Px(30), w - pad * 2, Theme.Px(18)), StringAlignment.Center);
         }
@@ -263,10 +263,10 @@ namespace Huayi.Ui
                     Prompt.Elevate();
                     return;
                 }
-                if (!Tunnel.KernelInstalled)
+                if (!Engine.Installed)
                 {
                     var result = MessageBox.Show(
-                        "还没有安装 WireGuard 内核，是否现在下载并安装？",
+                        "还没有安装 mihomo 内核，是否现在下载并安装？\r\n下载约 21 MB。",
                         "花意加速器", MessageBoxButtons.OKCancel, MessageBoxIcon.Information);
                     if (result == DialogResult.OK) Prompt.InstallKernel();
                     return;

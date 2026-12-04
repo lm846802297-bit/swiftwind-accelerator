@@ -1,15 +1,30 @@
-# 花意加速器 · Windows 版
+# 花意加速器 · Windows 版 v2
 
-同一条 Cloudflare WARP 免费线路 + 同一套桃井爱莉粉黑舞台界面，桌面端的独立实现。
-与 Android 版共用节点清单、分流规则和地区映射，但渲染、隧道、统计全部是 Windows 原生实现。
+桃井爱莉粉黑舞台界面 + **mihomo 内核**（订阅节点 + TUN 全局接管）的 Windows 桌面客户端。
+
+## 为什么换内核
+
+v1 走 Cloudflare WARP 的免费 WireGuard 节点。2026-12-04 在本机（北京联通宽带）实测：
+
+- 隧道装得上、网卡 Up、路由和 DNS 都正确下发，但 `wg show` 永远是 `latest handshake: none`、`0 B received`
+- 五个入口（`engage` 域名、`162.159.192.1:2408`、`188.114.97.1:2408`、`:500`、`:4500`）全部零回包
+- 换两个全新注册账号（补上官方 `PATCH /reg/{id}` 的 `warp_enabled=true`）结果不变
+- 同网络 ICMP 到 `162.159.193.1` 通（197 ms）、UDP 到 `8.8.8.8:53` 通、**UDP 到 `1.1.1.1:53` 超时**
+- 网卡层字节计数一直在收发，排除本机防火墙/WFP 拦截
+
+结论：Cloudflare 的 UDP 在这条网络上被针对性阻断，WARP 免费线路在国内不可用，不是客户端的问题。
+
+v2 因此把连接层换成 **mihomo**：节点来自你自己的订阅，内核负责 TUN、DNS、分流、延迟测试，界面保持不变。
 
 ## 它是什么
 
-- **真实可用的 WireGuard 隧道**：向 Cloudflare 注册 WARP 免费账号（X25519 本地实现），把 `.conf` 交给 **官方 WireGuard for Windows 内核**建立隧道，不是假连接。
-- **真实的数据面校验**：连上后请求 `https://www.cloudflare.com/cdn-cgi/trace`，拿到 `ip` 才算成功，并从 `colo` 解析出口地区。
-- **智能 / 全局两种接管方式**：智能模式只把海外 IPv4（1208 条 CIDR）和公网 IPv6 送进隧道，国内直连；全局模式 `0.0.0.0/0 + ::/0`。
-- **线路体检 + 自动换线**：ICMP 探测（失败退回 TCP 443）打分排序；连接失败自动尝试下一条线路，心跳 20 秒一次，连续 2 次失败触发换线。
-- **纯自绘界面**：单窗口、无子控件，1080×760（按 DPI 缩放），自绘标题栏、竖向导航、圆形连接键。
+- **真实隧道**：mihomo 创建 `Huayi` TUN 网卡，接管系统流量；关闭时进程退出、网卡与路由自动回收。
+- **真实连通校验**：连接前后各请求一次 `cdn-cgi/trace`，出口 IP 必须变化才算连上，杜绝"假已连接"。
+- **节点来自订阅**：粘贴 Clash 订阅链接或 YAML，节点定义原样内联进配置（不自己解析 YAML，避免把 emoji/引号弄坏）。
+- **体检走内核**：一键体检调用 mihomo 的 `/proxies/{name}/delay`，测的是**通过该节点的真实延迟**，不是 ICMP。
+- **智能 / 全局**：智能模式按 `GEOIP,CN,DIRECT` 分流（规则库下载不到时自动退化为全局），全局模式全量走节点。
+- **自动换线**：心跳 20 秒一次，连续 2 次失败切到下一条可用节点。
+- **纯自绘界面**：单窗口、无子控件，1080×760（DPI 缩放），自绘标题栏、竖向导航、圆形连接键。
 
 ## 构建
 
@@ -19,22 +34,14 @@
 powershell -ExecutionPolicy Bypass -File windows\build.ps1
 ```
 
-产物：`windows\build\HuayiAccelerator.exe`（约 360 KB，含图标与应用清单）。
-
-只跑内核自检：
-
-```powershell
-windows\build\selftest.exe
-```
-
-自检覆盖 RFC 7748 的 X25519 测试向量、双方公钥推导、DH 共享密钥一致性，并会真实注册一次 WARP、构建 16 条线路、做 ICMP 体检、拼出分流配置。
+产物：`windows\build\HuayiAccelerator.exe`（约 390 KB）。
 
 ## 使用
 
-1. 运行 `HuayiAccelerator.exe`，首屏会点「安装内核」下载官方 WireGuard 客户端（约 1 分钟，会弹一次 UAC）。
-2. 设置页点「以管理员重启」——建立/关闭隧道需要管理员权限，程序自身以普通权限启动。
-3. 首页选「智能连接」或「全局连接」，点中间圆形按钮。
-4. 想手动选线路就去节点页：一键体检 → 按延迟/质量分排序 → 点某一行选中（已连接时会询问是否重连）。
+1. 运行 `HuayiAccelerator.exe`，设置页点「安装内核」下载 mihomo + wintun（约 21 MB，需要一次 UAC）。
+2. 同一页「订阅链接」里粘贴 Clash 订阅链接（或直接粘贴 YAML），保存后会自动读取节点。
+3. 点「以管理员重启」——创建 TUN 需要管理员权限。
+4. 回首页点圆形按钮连接；节点页可一键体检、手动选节点。
 
 ## 目录
 
@@ -42,52 +49,37 @@ windows\build\selftest.exe
 windows/
   build.ps1              一键构建（csc 直编，无 dotnet）
   assets/
-    foreign_ipv4.txt     1208 条海外 IPv4 CIDR（智能分流的 AllowedIPs）
-    app.ico              多尺寸图标（由 Android 启动图标生成）
+    app.ico              多尺寸图标
+  tools/
+    WarpProbe.cs         WARP 注册探针（诊断用，不参与打包）
+    EngineProbe.cs       mihomo 引擎探针（诊断用）
   src/
     Program.cs           STAThread、单实例、TLS1.2、全局异常
     app.manifest         asInvoker + PerMonitorV2 DPI
     Core/Util.cs         路径、日志、JSON、HTTP
-    Core/Crypto.cs       X25519（TweetNaCl 16×16-bit limb）
-    Core/Warp.cs         WARP 注册、16 条优选线路、配置生成
-    Core/Prober.cs       ICMP/TCP 体检、colo→地区映射
-    Core/Tunnel.cs       WireGuard 服务安装/卸载、分流改写、内核安装
+    Core/Engine.cs       mihomo 下载/启动/配置生成/API（节点、延迟、流量、模式）
     Core/AppCore.cs      连接状态机、心跳、自动换线、持久化
+    Core/Tunnel.cs       WireGuard 相关（v1 遗留，仅保留提权与清理）
+    Core/Warp.cs         WARP 注册（v1 遗留，诊断用）
+    Core/Prober.cs       trace 查询、colo→地区映射
     Ui/Theme.cs          配色/字体/圆角/背景光
     Ui/View.cs           自绘视图基类 + 绘图工具
     Ui/MainForm.cs       窗口、标题栏、导航、托盘
     Ui/HomeView.cs       首页
     Ui/NodesView.cs      节点列表
     Ui/SettingsView.cs   设置
-    Ui/Prompt.cs         提权/装内核/打开目录
+    Ui/Prompt.cs         提权/装内核/订阅输入框/进度窗
 ```
 
-运行数据在 `%APPDATA%\HuayiAccelerator`；隧道配置写到 `%ProgramData%\HuayiAccelerator\Huayi.conf`（WireGuard 服务以 LocalSystem 读取，必须放这里）。
+运行数据在 `%APPDATA%\HuayiAccelerator`：
+
+- `state.json` 节点与选择
+- `huayi.log` 界面日志
+- `mihomo\` 内核、`config.yaml`、`sub.yaml`、`core.log`
 
 ## 诚实说明
 
-- 体检只能测入口可达性和延迟。WARP 入口是 UDP anycast，不建隧道无法完成 WireGuard 握手，所以**质量分仅供参考，真实可用性以连接时的 trace 校验为准**——界面上也这么写。
-- 出口地区来自 Cloudflare 的 `colo` 字段，是**最终出口**，不是入口 IP 的归属地。同一入口在不同时段可能落到不同机房。
-- Windows 上隧道由官方 WireGuard 服务承载，服务名 `WireGuardTunnel$Huayi`；程序退出时会尝试卸载服务，避免残留。
-- 仅支持 Windows 10/11 x64。ARM64 未验证。
-
-## 实测记录：国内网络下 WARP 直连不可用
-
-2026-12-04 在本机（北京联通宽带）做过完整对照实验，结论是**这不是代码问题，是网络层阻断**：
-
-| 实验 | 结果 |
-| --- | --- |
-| 隧道安装、适配器 Up、路由与 DNS 下发 | 正常 |
-| `wg show` 握手 | `latest handshake: none`，`0 B received`，只有 sent 在涨 |
-| 5 个入口（`engage` 域名、`162.159.192.1:2408`、`188.114.97.1:2408`、`:500`、`:4500`） | 全部 0 字节回包 |
-| 两个全新注册账号（含官方 `PATCH /reg/{id}` `warp_enabled=true`） | 同上 |
-| 同网络 ICMP 到 `162.159.193.1` | 通，197 ms |
-| 同网络 UDP `8.8.8.8:53` | 通 |
-| 同网络 UDP `1.1.1.1:53` | **超时** |
-| 网卡层字节计数 | 一直在收发（说明不是本机防火墙/WFP 拦截） |
-
-`1.1.1.1:53` 超时而 `8.8.8.8:53` 正常，加上所有 WARP 入口的 UDP 握手均无回包，指向 **Cloudflare 的 UDP 在本网络被针对性阻断**。因此 WARP 免费线路在国内容器里连不通，换运营商的移动网络可能可用，需要实机验证。
-
-程序对此的处理是**如实报错**：`cdn-cgi/trace` 必须看到 `warp=on` 才算连接成功，只拿到 IP（说明请求没走隧道）一律判失败，避免"假连接"。
-
-要在国内可用，需要换成能承载真实节点的上游（例如导入自有 WireGuard 配置，或接 Clash/mihomo 内核跑订阅），而不是依赖 WARP 的 UDP 2408。
+- 订阅必须是 **Clash 格式**（含 `proxies:`），v2ray base64 订阅会明确报错而不是静默空列表。
+- 智能模式的 `GEOIP,CN` 依赖 `geoip.metadb`；安装时下载失败会自动去掉该规则（退化为全局），不会导致内核起不来。
+- 节点质量取决于你的服务商，程序只负责如实测量与展示。
+- 仅支持 Windows 10/11 x64。

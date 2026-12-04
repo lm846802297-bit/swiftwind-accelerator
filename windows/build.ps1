@@ -29,7 +29,9 @@ $refs = @(
     "$fw\System.Core.dll",
     "$fw\System.Drawing.dll",
     "$fw\System.Windows.Forms.dll",
-    "$fw\System.ServiceProcess.dll"
+    "$fw\System.ServiceProcess.dll",
+    "$fw\System.IO.Compression.dll",
+    "$fw\System.IO.Compression.FileSystem.dll"
 ) | ForEach-Object { "/r:$_" }
 
 New-Item -ItemType Directory -Force -Path $build | Out-Null

@@ -32,6 +32,18 @@ namespace Huayi.Ui
             float y = _area.Y - _scroll;
             float rowW = _area.Width;
 
+            // 订阅
+            y = Group(g, "订阅", y);
+            y = ActionRow(g, new RectangleF(_area.X, y, rowW, Theme.Px(64)), "订阅链接",
+                Engine.HasSubscription
+                    ? "已导入 " + Engine.NodeCount + " 个节点 · " + (Engine.SubscriptionFromFile ? "本地 YAML" : Tidy(Engine.SubscriptionUrl))
+                    : "粘贴服务商提供的 Clash 订阅链接或 YAML",
+                Engine.HasSubscription ? "更换" : "填入链接", false, "set.sub");
+            y += Theme.Px(8);
+            y = ActionRow(g, new RectangleF(_area.X, y, rowW, Theme.Px(64)), "刷新节点",
+                "重新拉取订阅并更新节点列表", "立即刷新", false, "set.subrefresh");
+            y += Theme.Px(14);
+
             // 连接方式
             y = Group(g, "连接方式", y);
             y = ChoiceRow(g, new RectangleF(_area.X, y, rowW, Theme.Px(56)), "智能连接",
@@ -50,15 +62,15 @@ namespace Huayi.Ui
 
             // 内核
             y = Group(g, "连接内核", y);
-            y = ActionRow(g, new RectangleF(_area.X, y, rowW, Theme.Px(64)), "WireGuard 内核",
-                Tunnel.KernelInstalled ? "已安装 · " + Tunnel.WireGuardPath : "未安装，连接前需要先安装",
-                Tunnel.KernelInstalled ? "已就绪" : "安装内核", Tunnel.KernelInstalled, "set.kernel");
+            y = ActionRow(g, new RectangleF(_area.X, y, rowW, Theme.Px(64)), "mihomo 内核",
+                Engine.Installed ? "已安装 · v1.19.34" : "未安装，连接前需要先安装（约 21 MB）",
+                Engine.Installed ? "已就绪" : "安装内核", Engine.Installed, "set.kernel");
             y += Theme.Px(14);
 
             // 权限
             y = Group(g, "系统权限", y);
             y = ActionRow(g, new RectangleF(_area.X, y, rowW, Theme.Px(64)), "管理员权限",
-                Tunnel.IsElevated ? "已获得，可以创建和关闭 VPN 隧道" : "当前为普通权限，隧道功能不可用",
+                Tunnel.IsElevated ? "已获得，可以创建和关闭 TUN 虚拟网卡" : "当前为普通权限，TUN 模式不可用",
                 Tunnel.IsElevated ? "已获得" : "以管理员重启", Tunnel.IsElevated, "set.elevate");
             y += Theme.Px(14);
 
@@ -66,9 +78,9 @@ namespace Huayi.Ui
             y = Group(g, "关于与隐私", y);
             y = InfoCard(g, new RectangleF(_area.X, y, rowW, Theme.Px(145)), new[]
             {
-                new[] { "版本", "v" + Program.Version + " · WARP 免费节点", "set.version" },
+                new[] { "版本", "v" + Program.Version + " · mihomo 内核", "set.version" },
                 new[] { "数据目录", Paths.DataDir, "set.data" },
-                new[] { "运行日志", "huayi.log · 本地保存，不上传", "set.log" },
+                new[] { "运行日志", "huayi.log · core.log · 仅本地", "set.log" },
                 new[] { "隐私说明", "不收集任何用户数据", "set.privacy" },
                 new[] { "项目主页", "github.com/lm846802297-bit/swiftwind-accelerator", "set.repo" }
             });
@@ -197,6 +209,13 @@ namespace Huayi.Ui
 
         // 说明：关于区已改为单卡多行（InfoCard），保留 LinkRow 供后续扩展。
 
+        private static string Tidy(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            text = text.Replace("\r", " ").Replace("\n", " ");
+            return text.Length > 28 ? text.Substring(0, 28) + "…" : text;
+        }
+
         public override bool MouseWheel(int delta)
         {
             _scroll = Math.Max(0, _scroll - delta / 120f * Theme.Px(60));
@@ -208,12 +227,22 @@ namespace Huayi.Ui
             if (hot.Id == "set.smart") { C.SetSmartMode(true); return; }
             if (hot.Id == "set.global") { C.SetSmartMode(false); return; }
             if (hot.Id == "set.autoswitch") { C.AutoSwitch = !C.AutoSwitch; C.Save(); C.Notify(); return; }
+            if (hot.Id == "set.sub")
+            {
+                string text = Prompt.AskSubscription(Engine.SubscriptionFromFile ? "" : Engine.SubscriptionUrl);
+                if (text == null) return;
+                if (text.Length == 0) { Engine.ClearSubscription(); C.Notify(); return; }
+                string result = C.ImportSubscription(text);
+                MessageBox.Show(result, "订阅", MessageBoxButtons.OK,
+                    result.StartsWith("导入失败", StringComparison.Ordinal) ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+                return;
+            }
+            if (hot.Id == "set.subrefresh") { C.RefreshSubscriptionAsync(); return; }
             if (hot.Id == "set.kernel")
             {
-                if (Tunnel.KernelInstalled)
+                if (Engine.Installed)
                 {
-                    var dir = System.IO.Path.GetDirectoryName(Tunnel.WireGuardPath);
-                    Prompt.OpenFolder(string.IsNullOrEmpty(dir) ? Paths.DataDir : dir);
+                    Prompt.OpenFolder(Engine.Dir);
                 }
                 else
                 {
@@ -247,10 +276,10 @@ namespace Huayi.Ui
             {
                 MessageBox.Show(
                     "花意加速器不收集、不上传任何用户数据。\r\n\r\n" +
-                    "· 节点信息由 Cloudflare WARP 公开接口注册获得\r\n" +
+                    "· 订阅配置只保存在本机 " + Paths.DataDir + "\r\n" +
                     "· 出口地区通过 cloudflare.com/cdn-cgi/trace 查询\r\n" +
-                    "· 配置与日志仅保存在本机 " + Paths.DataDir + "\r\n" +
-                    "· 隧道由官方 WireGuard 内核建立，本程序不接触明文流量",
+                    "· 隧道由 mihomo 内核在本机建立，日志只写本地文件\r\n" +
+                    "· 本程序不含任何统计上报代码",
                     "隐私说明", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }

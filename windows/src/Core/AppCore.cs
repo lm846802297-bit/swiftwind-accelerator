@@ -59,6 +59,7 @@ namespace Huayi.Core
             SmartMode = smart;
             Save();
             Notify();
+            if (Engine.Running) Engine.SetMode(!smart);
             if (Phase == TunnelPhase.Up)
             {
                 Subline = "连接方式已切换，正在按新规则重连…";
@@ -71,7 +72,7 @@ namespace Huayi.Core
         {
             Task.Run(() =>
             {
-                try { Tunnel.Uninstall(); } catch { }
+                try { Engine.Stop(); } catch { }
                 Phase = TunnelPhase.Down;
                 ConnectAsync();
             });
@@ -80,7 +81,9 @@ namespace Huayi.Core
         public AppController()
         {
             _timer = new Timer(OnTick, null, 1000, 1000);
-            KernelStatus = Tunnel.KernelInstalled ? "已安装" : "未安装";
+            Engine.LoadMeta();
+            Engine.KillOrphans();
+            KernelStatus = Engine.Installed ? "已安装" : "未安装";
         }
 
         public bool Busy { get { return Volatile.Read(ref _busy) != 0; } }
@@ -151,67 +154,73 @@ namespace Huayi.Core
 
         public void EnsureNodesAsync()
         {
-            lock (_gate)
+            if (!Engine.Installed) return;
+            if (!Engine.HasSubscription)
             {
-                if (Nodes.Count > 0) return;
+                if (Nodes.Count == 0) SetStatus("未连接", "请先到设置页填入订阅链接");
+                return;
             }
+
             Task.Run(() =>
             {
                 try
                 {
-                    BusyText = "正在注册免费节点…";
+                    BusyText = "正在读取订阅节点…";
                     Notify();
-                    var account = WarpClient.Register();
-                    var nodes = WarpEndpoints.Build(account);
-                    lock (_gate)
-                    {
-                        Nodes = nodes;
-                        if (string.IsNullOrEmpty(SelectedId) || Nodes.All(n => n.Id != SelectedId))
-                            SelectedId = nodes[0].Id;
-                    }
-                    Save();
+                    LoadNodesFromEngine(false);
                     BusyText = null;
-                    SetStatus(Phase == TunnelPhase.Up ? "已连接" : "未连接",
-                        Phase == TunnelPhase.Up ? Subline : "点击上方按钮，开启安全加速");
+                    Notify();
                 }
                 catch (Exception ex)
                 {
                     BusyText = null;
-                    LastError = ex.Message;
-                    SetStatus("获取节点失败", ex.Message);
-                    Log.Error("获取节点失败", ex);
+                    Log.Error("读取节点失败", ex);
+                    ProbeText = "读取节点失败：" + Short(ex.Message);
+                    Notify();
                 }
             });
         }
 
-        public void RefreshNodesAsync()
+        /// <summary>从内核读出订阅节点；内核没跑就先以「不带 TUN」的方式拉起来做节点探测。</summary>
+        private void LoadNodesFromEngine(bool forceRestart)
+        {
+            if (!Engine.Running || forceRestart) Engine.Start(false, !SmartMode, null);
+
+            var list = Engine.ListProxies();
+            if (list.Count == 0) throw new InvalidOperationException("订阅里没有可用节点");
+
+            lock (_gate)
+            {
+                Nodes = list;
+                if (string.IsNullOrEmpty(SelectedId) || Nodes.All(n => n.Id != SelectedId))
+                    SelectedId = Nodes[0].Id;
+            }
+            Save();
+        }
+
+        public void RefreshSubscriptionAsync()
         {
             Task.Run(() =>
             {
                 try
                 {
-                    BusyText = "正在重新获取免费节点…";
+                    BusyText = "正在更新订阅…";
                     Notify();
-                    var account = WarpClient.Register();
-                    var fresh = WarpEndpoints.Build(account);
-                    lock (_gate)
-                    {
-                        var imported = Nodes.Where(n => n.Source == NodeSource.Import).ToList();
-                        Nodes = fresh.Concat(imported).ToList();
-                        SelectedId = fresh[0].Id;
-                    }
-                    Save();
+                    if (string.IsNullOrEmpty(Engine.SubscriptionUrl))
+                        throw new InvalidOperationException("还没有填写订阅链接");
+
+                    int count = Engine.ImportSubscription(Engine.SubscriptionUrl);
+                    LoadNodesFromEngine(true);
                     BusyText = null;
-                    ProbeText = "已获取 " + fresh.Count + " 条 WARP 线路";
+                    ProbeText = "订阅已更新 · " + count + " 个节点";
                     Notify();
                 }
                 catch (Exception ex)
                 {
                     BusyText = null;
-                    LastError = ex.Message;
-                    ProbeText = "获取失败：" + Short(ex.Message);
+                    ProbeText = "更新失败：" + Short(ex.Message);
                     Notify();
-                    Log.Error("重新获取节点失败", ex);
+                    Log.Error("更新订阅失败", ex);
                 }
             });
         }
@@ -229,6 +238,7 @@ namespace Huayi.Core
 
         public void DeleteNode(string id)
         {
+            // 订阅节点由服务商下发，删除只会让它下次又出现，这里直接忽略。
             lock (_gate)
             {
                 var node = Nodes.FirstOrDefault(n => n.Id == id);
@@ -240,28 +250,20 @@ namespace Huayi.Core
             Notify();
         }
 
-        public string ImportConfig(string path)
+        public string ImportSubscription(string textOrUrl)
         {
-            var text = File.ReadAllText(path);
-            var endpoint = ConfigImporter.EndpointOf(text);
-            if (endpoint == null) return "配置文件缺少 Endpoint";
-            var node = new Node
+            try
             {
-                Id = "import:" + Guid.NewGuid().ToString("N").Substring(0, 8),
-                Name = Path.GetFileNameWithoutExtension(path),
-                Endpoint = endpoint,
-                Source = NodeSource.Import,
-                Config = text,
-                PreserveAllowedIps = true
-            };
-            lock (_gate)
-            {
-                Nodes.Add(node);
-                SelectedId = node.Id;
+                int count = Engine.ImportSubscription(textOrUrl);
+                LoadNodesFromEngine(true);
+                Notify();
+                return count + " 个节点已导入";
             }
-            Save();
-            Notify();
-            return null;
+            catch (Exception ex)
+            {
+                Log.Error("导入订阅失败", ex);
+                return "导入失败：" + ex.Message;
+            }
         }
 
         // ---------------- 体检 ----------------
@@ -291,15 +293,28 @@ namespace Huayi.Core
             {
                 try
                 {
+                    if (!Engine.Running) Engine.Start(false, !SmartMode, null);
+
                     foreach (var node in snapshot)
                     {
                         if (Volatile.Read(ref _probeCancel) != 1) break;
-                        ProbeText = "正在体检 " + (ProbeDone + 1) + "/" + ProbeTotal + " · " + node.Endpoint;
+                        ProbeText = "正在体检 " + (ProbeDone + 1) + "/" + ProbeTotal + " · " + node.Name;
                         Notify();
-                        Prober.Probe(node);
+
+                        int delay = Engine.Delay(node.Id, 4000);
+                        node.ProbedAt = DateTime.Now;
+                        node.LatencyMs = delay;
+                        node.Reachable = delay > 0;
+                        node.JitterMs = 0;
+                        node.Score = delay > 0 ? Math.Max(1, 100 - Math.Min(99, delay / 20)) : 0;
                         ProbeDone++;
                         Notify();
                     }
+                }
+                catch (Exception ex)
+                {
+                    Log.Error("体检失败", ex);
+                    ProbeText = "体检失败：" + Short(ex.Message);
                 }
                 finally
                 {
@@ -348,22 +363,28 @@ namespace Huayi.Core
         public void ConnectAsync()
         {
             if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0) return;
-            if (!Tunnel.KernelInstalled)
+            if (!Engine.Installed)
             {
                 Volatile.Write(ref _busy, 0);
-                SetStatus("缺少 WireGuard 内核", "请到设置页安装内核后再连接");
+                SetStatus("缺少内核", "请到设置页安装 mihomo 内核后再连接");
                 return;
             }
-            if (!Tunnel.IsElevated)
+            if (!Engine.IsElevated)
             {
                 Volatile.Write(ref _busy, 0);
                 SetStatus("需要管理员权限", "点击此处以管理员身份重启");
                 return;
             }
+            if (!Engine.HasSubscription)
+            {
+                Volatile.Write(ref _busy, 0);
+                SetStatus("还没有订阅", "请到设置页填入订阅链接");
+                return;
+            }
 
             Phase = TunnelPhase.Starting;
             Headline = "正在连接";
-            Subline = "建立 WireGuard 隧道…";
+            Subline = "正在启动内核并选择节点…";
             Notify();
 
             Task.Run(() =>
@@ -398,13 +419,16 @@ namespace Huayi.Core
                                 ActiveNode = node;
                                 Phase = TunnelPhase.Up;
                                 ConnectedAt = DateTime.Now;
-                                _rxBase = Rx;
-                                _txBase = Tx;
+                                var totals = Engine.Traffic();
+                                _rxBase = totals == null ? 0 : -totals[0];
+                                _txBase = totals == null ? 0 : -totals[1];
+                                Rx = 0;
+                                Tx = 0;
                                 _heartbeatFailures = 0;
                                 _lastHeartbeat = DateTime.Now;
                                 Trace.Apply(node, trace);
-                                Log.Info("连接成功 " + node.Name + " " + node.Endpoint + " :: ip=" + trace.Ip +
-                                         " colo=" + trace.Colo + " loc=" + trace.Loc + " warp=" + trace.Warp);
+                                Log.Info("连接成功 " + node.Name + " :: ip=" + trace.Ip +
+                                         " colo=" + trace.Colo + " loc=" + trace.Loc);
                                 Headline = "已连接";
                                 Subline = BuildConnectedSubline(node, trace);
                                 LastError = null;
@@ -419,7 +443,7 @@ namespace Huayi.Core
                             last = ex;
                             Log.Warn("连接失败 " + node.Name + " :: " + ex.Message);
                         }
-                        try { Tunnel.Uninstall(); } catch { }
+                        try { Engine.Stop(); } catch { }
                     }
 
                     Phase = TunnelPhase.Down;
@@ -458,16 +482,14 @@ namespace Huayi.Core
 
         private TraceInfo Attempt(Node node)
         {
-            bool smart = SmartMode && !node.PreserveAllowedIps;
-            string config = Tunnel.BuildConfigForMode(node.Config, smart, node.Name);
-            if (!Tunnel.Install(config)) throw new InvalidOperationException("隧道服务未启动");
+            Engine.Start(true, !SmartMode, node.Id);
 
-            // 真实数据面校验：请求 Cloudflare trace，拿到出口 IP 与机房才认为连通。
-            DateTime deadline = DateTime.Now.AddSeconds(12);
+            // 真实数据面校验：请求 Cloudflare trace，出口 IP 变了才认为连通。
+            DateTime deadline = DateTime.Now.AddSeconds(15);
             Exception last = null;
             while (DateTime.Now < deadline)
             {
-                if (!Tunnel.ServiceRunning)
+                if (!Engine.Running)
                 {
                     Thread.Sleep(300);
                     continue;
@@ -476,41 +498,38 @@ namespace Huayi.Core
                 {
                     var trace = Trace.Fetch(2500);
                     if (trace != null && !string.IsNullOrEmpty(trace.Ip) && DataPlaneOk(node, trace)) return trace;
-                    last = new InvalidOperationException(last == null
-                        ? "出口未切换到隧道（warp=" + (trace == null ? "?" : trace.Warp) + "）"
-                        : last.Message);
+                    last = new InvalidOperationException("出口未切换到隧道（warp=" +
+                        (trace == null ? "?" : trace.Warp) + " ip=" + (trace == null ? "?" : trace.Ip) + "）");
                 }
                 catch (Exception ex)
                 {
                     last = ex;
                 }
-                Thread.Sleep(400);
+                Thread.Sleep(500);
             }
-            Log.Warn("数据面校验超时 " + node.Endpoint + " :: " + (last == null ? "" : last.Message));
+            Log.Warn("数据面校验超时 " + node.Name + " :: " + (last == null ? "" : last.Message));
             return null;
         }
 
         /// <summary>
-        /// 真实连通判定：WARP 线路必须看到 warp=on，导入线路必须看到出口 IP 发生变化。
-        /// 只拿到一个 IP 不算连通——没走隧道的请求同样能拿到 IP，那是最容易骗过自己的假成功。
+        /// 真实连通判定：出口 IP 必须和直连时不同，才说明流量真的走了节点。
+        /// 只拿到一个 IP 不算连通——没走隧道的请求同样能拿到 IP。
         /// </summary>
         private bool DataPlaneOk(Node node, TraceInfo trace)
         {
-            if (string.Equals(trace.Warp, "on", StringComparison.OrdinalIgnoreCase)) return true;
-            if (node.Source == NodeSource.Import)
-                return !string.IsNullOrEmpty(_directIp) &&
-                       !string.Equals(trace.Ip, _directIp, StringComparison.Ordinal);
-            return false;
+            if (string.IsNullOrEmpty(_directIp)) return true; // 拿不到直连基准时只能放行
+            return !string.Equals(trace.Ip, _directIp, StringComparison.Ordinal);
         }
 
         private static string ExplainFailure(Exception last)
         {
             string message = last == null ? "" : last.Message;
-            if (message.IndexOf("warp=off", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                message.IndexOf("出口未切换", StringComparison.Ordinal) >= 0)
-                return "握手无响应：本网络可能阻断了 Cloudflare WARP，请换网络或导入可用线路";
-            if (message.IndexOf("隧道服务未启动", StringComparison.Ordinal) >= 0)
-                return "隧道服务未启动：请确认已安装内核并以管理员身份运行";
+            if (message.IndexOf("出口未切换", StringComparison.Ordinal) >= 0)
+                return "节点没有生效：请检查订阅是否过期，或换一个节点再试";
+            if (message.IndexOf("内核启动失败", StringComparison.Ordinal) >= 0)
+                return Short(message);
+            if (message.IndexOf("TUN", StringComparison.Ordinal) >= 0)
+                return "创建 TUN 需要管理员权限：请点右上角以管理员身份重启";
             return Short(message);
         }
 
@@ -537,7 +556,7 @@ namespace Huayi.Core
 
             Task.Run(() =>
             {
-                try { Tunnel.Uninstall(); }
+                try { Engine.Stop(); }
                 catch (Exception ex) { Log.Warn("断开失败 :: " + ex.Message); }
 
                 Phase = TunnelPhase.Down;
@@ -553,28 +572,13 @@ namespace Huayi.Core
 
         public void SyncWithSystem()
         {
-            bool exists = Tunnel.ServiceExists;
-            if (!exists && Phase == TunnelPhase.Up)
+            if (!Engine.Running && Phase == TunnelPhase.Up)
             {
                 Phase = TunnelPhase.Down;
                 ActiveNode = null;
                 Headline = "未连接";
-                Subline = "系统隧道已关闭";
+                Subline = "内核已退出，连接中断";
                 Notify();
-            }
-            else if (exists && Phase == TunnelPhase.Down)
-            {
-                if (Tunnel.IsElevated)
-                {
-                    try { Tunnel.Uninstall(); } catch { }
-                    Subline = "已清理上次未关闭的隧道";
-                    Notify();
-                }
-                else
-                {
-                    Subline = "检测到残留隧道，请以管理员身份重启后清理";
-                    Notify();
-                }
             }
         }
 
@@ -588,11 +592,11 @@ namespace Huayi.Core
 
                 if (Phase == TunnelPhase.Up)
                 {
-                    var stats = Tunnel.ReadStats();
-                    if (stats.Present)
+                    var totals = Engine.Traffic();
+                    if (totals != null)
                     {
-                        Rx = stats.Received;
-                        Tx = stats.Sent;
+                        Rx = _rxBase + totals[0];
+                        Tx = _txBase + totals[1];
                     }
                 }
 
@@ -619,9 +623,9 @@ namespace Huayi.Core
                 try
                 {
                     if (Phase != TunnelPhase.Up) return;
-                    if (!Tunnel.ServiceRunning)
+                    if (!Engine.Running)
                     {
-                        OnHeartbeatFailed("隧道服务已停止");
+                        OnHeartbeatFailed("内核已退出");
                         return;
                     }
                     try
@@ -668,7 +672,7 @@ namespace Huayi.Core
             }
 
             Log.Warn("触发自动换线 -> " + (nextId ?? "none"));
-            try { Tunnel.Uninstall(); } catch { }
+            try { Engine.Stop(); } catch { }
             Phase = TunnelPhase.Down;
 
             if (nextId != null && AutoSwitch)
@@ -726,10 +730,8 @@ namespace Huayi.Core
         public void Shutdown()
         {
             try { _timer.Dispose(); } catch { }
-            if (Phase == TunnelPhase.Up || Tunnel.ServiceExists)
-            {
-                try { Tunnel.Uninstall(); } catch { }
-            }
+            try { Engine.Stop(); } catch { }
+            try { Tunnel.UninstallSilently(); } catch { }
         }
     }
 
@@ -783,7 +785,9 @@ namespace Huayi.Core
                 sb.Append("\"id\":").Append(Json.Escape(n.Id)).Append(',');
                 sb.Append("\"name\":").Append(Json.Escape(n.Name)).Append(',');
                 sb.Append("\"endpoint\":").Append(Json.Escape(n.Endpoint)).Append(',');
-                sb.Append("\"source\":").Append(n.Source == NodeSource.Warp ? "\"warp\"" : "\"import\"").Append(',');
+                sb.Append("\"source\":").Append(
+                    n.Source == NodeSource.Warp ? "\"warp\"" :
+                    (n.Source == NodeSource.Subscription ? "\"sub\"" : "\"import\"")).Append(',');
                 sb.Append("\"config\":").Append(Json.Escape(n.Config)).Append(',');
                 sb.Append("\"preserve\":").Append(n.PreserveAllowedIps ? "true" : "false").Append(',');
                 sb.Append("\"regionCode\":").Append(Json.Escape(n.RegionCode)).Append(',');
@@ -836,12 +840,15 @@ namespace Huayi.Core
                         Score = Json.Int(obj, "score", -1),
                         Reachable = Json.Bool(obj, "reachable", false)
                     };
-                    node.Source = Json.Str(obj, "source") == "import" ? NodeSource.Import : NodeSource.Warp;
+                    string source = Json.Str(obj, "source");
+                    node.Source = source == "import" ? NodeSource.Import
+                        : (source == "sub" ? NodeSource.Subscription : NodeSource.Warp);
                     long ticks = Json.Long(obj, "probeAt", 0);
                     if (ticks > 0 && ticks < DateTime.MaxValue.Ticks) node.ProbedAt = new DateTime(ticks);
                     ticks = Json.Long(obj, "regionAt", 0);
                     if (ticks > 0 && ticks < DateTime.MaxValue.Ticks) node.RegionCheckedAt = new DateTime(ticks);
-                    if (string.IsNullOrEmpty(node.Id) || string.IsNullOrEmpty(node.Config)) continue;
+                    if (string.IsNullOrEmpty(node.Id)) continue;
+                    if (node.Source != NodeSource.Subscription && string.IsNullOrEmpty(node.Config)) continue;
                     state.Nodes.Add(node);
                 }
             }

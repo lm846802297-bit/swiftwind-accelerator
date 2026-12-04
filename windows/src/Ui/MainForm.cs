@@ -239,7 +239,7 @@ namespace Huayi.Ui
             }
 
             // 底部信息
-            Theme.Text(g, "WARP 免费节点", Theme.F(9.5f, false), Color.FromArgb(0x88, 0xB8, 0x9B, 0xAD),
+            Theme.Text(g, "订阅节点 · mihomo", Theme.F(9.5f, false), Color.FromArgb(0x88, 0xB8, 0x9B, 0xAD),
                 new RectangleF(Theme.Px(16), _railArea.Bottom - Theme.Px(60), Theme.Px(160), Theme.Px(18)));
             Theme.Text(g, "v" + Program.Version, Theme.F(9.5f, false), Color.FromArgb(0x88, 0xB8, 0x9B, 0xAD),
                 new RectangleF(Theme.Px(16), _railArea.Bottom - Theme.Px(40), Theme.Px(160), Theme.Px(18)));
