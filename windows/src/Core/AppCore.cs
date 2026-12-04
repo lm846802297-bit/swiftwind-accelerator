@@ -517,7 +517,7 @@ namespace Huayi.Core
 
             // 真实数据面校验：统一走内核混合端口（和系统代理开没开无关），
             // 出口 IP 变了才认为连通。免费线路（MASQUE）冷启动要 5–10 秒。
-            DateTime deadline = DateTime.Now.AddSeconds(30);
+            DateTime deadline = DateTime.Now.AddSeconds(45);
             Exception last = null;
             while (DateTime.Now < deadline)
             {
@@ -528,7 +528,7 @@ namespace Huayi.Core
                 }
                 try
                 {
-                    var trace = Trace.FetchVia(Engine.MixPort, 6000);
+                    var trace = Trace.FetchVia(Engine.MixPort, 12000);
                     if (trace != null && !string.IsNullOrEmpty(trace.Ip) && DataPlaneOk(node, trace))
                     {
                         if (ProxyMode) SystemProxy.Enable(Engine.MixPort);
