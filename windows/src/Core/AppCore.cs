@@ -18,6 +18,7 @@ namespace Huayi.Core
         private int _probeCancel;
         private DateTime _lastHeartbeat = DateTime.MinValue;
         private int _heartbeatFailures;
+        private string _directIp;
 
         public List<Node> Nodes = new List<Node>();
         public string SelectedId;
@@ -369,6 +370,14 @@ namespace Huayi.Core
             {
                 try
                 {
+                    // 先记下直连出口 IP，用来判断后面的 trace 是不是真的走了隧道。
+                    try
+                    {
+                        var direct = Trace.Fetch(2500);
+                        if (direct != null && !string.IsNullOrEmpty(direct.Ip)) _directIp = direct.Ip;
+                    }
+                    catch { }
+
                     var chain = BuildAttemptChain();
                     Exception last = null;
                     int index = 0;
@@ -394,6 +403,8 @@ namespace Huayi.Core
                                 _heartbeatFailures = 0;
                                 _lastHeartbeat = DateTime.Now;
                                 Trace.Apply(node, trace);
+                                Log.Info("连接成功 " + node.Name + " " + node.Endpoint + " :: ip=" + trace.Ip +
+                                         " colo=" + trace.Colo + " loc=" + trace.Loc + " warp=" + trace.Warp);
                                 Headline = "已连接";
                                 Subline = BuildConnectedSubline(node, trace);
                                 LastError = null;
@@ -413,7 +424,7 @@ namespace Huayi.Core
 
                     Phase = TunnelPhase.Down;
                     Headline = "连接失败";
-                    Subline = last == null ? "没有可用线路" : Short(last.Message);
+                    Subline = ExplainFailure(last);
                     LastError = last == null ? null : last.Message;
                     Notify();
                 }
@@ -464,8 +475,10 @@ namespace Huayi.Core
                 try
                 {
                     var trace = Trace.Fetch(2500);
-                    if (trace != null && !string.IsNullOrEmpty(trace.Ip)) return trace;
-                    last = new InvalidOperationException("trace 返回为空");
+                    if (trace != null && !string.IsNullOrEmpty(trace.Ip) && DataPlaneOk(node, trace)) return trace;
+                    last = new InvalidOperationException(last == null
+                        ? "出口未切换到隧道（warp=" + (trace == null ? "?" : trace.Warp) + "）"
+                        : last.Message);
                 }
                 catch (Exception ex)
                 {
@@ -475,6 +488,30 @@ namespace Huayi.Core
             }
             Log.Warn("数据面校验超时 " + node.Endpoint + " :: " + (last == null ? "" : last.Message));
             return null;
+        }
+
+        /// <summary>
+        /// 真实连通判定：WARP 线路必须看到 warp=on，导入线路必须看到出口 IP 发生变化。
+        /// 只拿到一个 IP 不算连通——没走隧道的请求同样能拿到 IP，那是最容易骗过自己的假成功。
+        /// </summary>
+        private bool DataPlaneOk(Node node, TraceInfo trace)
+        {
+            if (string.Equals(trace.Warp, "on", StringComparison.OrdinalIgnoreCase)) return true;
+            if (node.Source == NodeSource.Import)
+                return !string.IsNullOrEmpty(_directIp) &&
+                       !string.Equals(trace.Ip, _directIp, StringComparison.Ordinal);
+            return false;
+        }
+
+        private static string ExplainFailure(Exception last)
+        {
+            string message = last == null ? "" : last.Message;
+            if (message.IndexOf("warp=off", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                message.IndexOf("出口未切换", StringComparison.Ordinal) >= 0)
+                return "握手无响应：本网络可能阻断了 Cloudflare WARP，请换网络或导入可用线路";
+            if (message.IndexOf("隧道服务未启动", StringComparison.Ordinal) >= 0)
+                return "隧道服务未启动：请确认已安装内核并以管理员身份运行";
+            return Short(message);
         }
 
         private static string BuildConnectedSubline(Node node, TraceInfo trace)

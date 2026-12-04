@@ -361,32 +361,54 @@ namespace Huayi.Core
 
     public static class Kernel
     {
-        public const string DownloadUrl = "https://download.wireguard.com/windows-client/wireguard-installer.exe";
+        public const string IndexUrl = "https://download.wireguard.com/windows-client/";
+        public const string FallbackMsiUrl = "https://download.wireguard.com/windows-client/wireguard-amd64-1.1.1.msi";
 
+        /// <summary>
+        /// 直接装官方 MSI。官方那个 86 KB 的 wireguard-installer.exe 是自解压引导器，
+        /// 静默参数 /S 不生效（会静默退出但不安装），所以这里自己解析目录、下 MSI、走 msiexec。
+        /// </summary>
         public static bool TryInstall(Action<string> progress)
         {
             if (Tunnel.KernelInstalled) return true;
             if (!Tunnel.IsElevated) throw new InvalidOperationException("安装内核需要管理员权限");
 
-            string target = Path.Combine(Path.GetTempPath(), "wireguard-installer.exe");
-            if (progress != null) progress("正在下载 WireGuard 内核…");
-            Download(DownloadUrl, target);
-            if (progress != null) progress("正在安装 WireGuard 内核…");
+            string target = Path.Combine(Path.GetTempPath(), "wireguard-amd64.msi");
+            if (progress != null) progress("正在下载 WireGuard 内核（约 3 MB）…");
+            Download(ResolveMsiUrl(), target);
 
-            var info = new ProcessStartInfo(target, "/S");
+            if (progress != null) progress("正在安装 WireGuard 内核…");
+            string msiexec = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "msiexec.exe");
+            var info = new ProcessStartInfo(msiexec, "/i \"" + target + "\" /qn /norestart");
             info.UseShellExecute = false;
             info.CreateNoWindow = true;
             using (var process = Process.Start(info))
             {
-                if (process != null) process.WaitForExit(180000);
+                if (process != null) process.WaitForExit(300000);
             }
 
-            for (int i = 0; i < 60; i++)
+            for (int i = 0; i < 120; i++)
             {
                 if (Tunnel.KernelInstalled) return true;
                 Thread.Sleep(500);
             }
             return Tunnel.KernelInstalled;
+        }
+
+        /// <summary>从官方目录页取最新的 amd64 MSI，取不到就退回已知版本。</summary>
+        public static string ResolveMsiUrl()
+        {
+            try
+            {
+                string html = NetText.Get(IndexUrl, 15000);
+                var match = System.Text.RegularExpressions.Regex.Match(html, @"wireguard-amd64-[0-9][0-9.]*\.msi");
+                if (match.Success) return IndexUrl + match.Value;
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("解析 WireGuard 目录失败 :: " + ex.Message);
+            }
+            return FallbackMsiUrl;
         }
 
         private static void Download(string url, string target)

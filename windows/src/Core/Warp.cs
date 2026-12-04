@@ -262,8 +262,45 @@ namespace Huayi.Core
             if (string.IsNullOrEmpty(account.AddressV4) && string.IsNullOrEmpty(account.AddressV6))
                 throw new FormatException("WARP 返回缺少接口地址");
 
+            TryEnableWarp(endpoint, account);
+
             Log.Info("WARP 注册成功 client=" + account.ClientId + " v4=" + account.AddressV4);
             return account;
+        }
+
+        /// <summary>
+        /// 官方客户端注册后的第二步：PATCH /reg/{id} 把设备标记为已开通 WARP。
+        /// 缺这一步时账号虽然注册成功，但边缘不会为该设备建立 WARP 会话，
+        /// WireGuard 握手包会被静默丢弃（表现为 wg show 只有 sent、0 B received）。
+        /// </summary>
+        private static void TryEnableWarp(string registerUrl, WarpAccount account)
+        {
+            if (string.IsNullOrEmpty(account.ClientId) || string.IsNullOrEmpty(account.Token))
+            {
+                Log.Warn("WARP 缺少 id/token，跳过 warp_enabled");
+                return;
+            }
+
+            try
+            {
+                var headers = new Dictionary<string, string>
+                {
+                    { "CF-Client-Version", "a-6.38.9-5641" },
+                    { "User-Agent", "1.1.1.1/6.38.9-5641 (Windows 10.0)" },
+                    { "Authorization", "Bearer " + account.Token }
+                };
+                string text = NetText.PatchJson(
+                    registerUrl + "/" + account.ClientId,
+                    "{\"warp_enabled\":true}",
+                    headers,
+                    20000);
+                var root = Json.ParseObject(text);
+                Log.Info("WARP 设备已开通 warp_enabled=" + Json.Bool(root, "warp_enabled", true));
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("WARP 开通失败 :: " + ex.Message);
+            }
         }
     }
 }

@@ -342,8 +342,18 @@ namespace Huayi.Core
 
         public static string PostJson(string url, string body, IDictionary<string, string> headers, int timeoutMs)
         {
+            return SendJson("POST", url, body, headers, timeoutMs);
+        }
+
+        public static string PatchJson(string url, string body, IDictionary<string, string> headers, int timeoutMs)
+        {
+            return SendJson("PATCH", url, body, headers, timeoutMs);
+        }
+
+        private static string SendJson(string method, string url, string body, IDictionary<string, string> headers, int timeoutMs)
+        {
             var request = (HttpWebRequest)WebRequest.Create(url);
-            request.Method = "POST";
+            request.Method = method;
             request.Proxy = null;
             request.ContentType = "application/json; charset=UTF-8";
             request.Accept = "application/json";
