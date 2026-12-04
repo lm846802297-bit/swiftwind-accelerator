@@ -10,7 +10,7 @@ namespace Huayi
 {
     internal static class Program
     {
-        public const string Version = "2.2.0";
+        public const string Version = "2.3.0";
         private static Mutex _mutex;
         public static Icon AppIcon;
 

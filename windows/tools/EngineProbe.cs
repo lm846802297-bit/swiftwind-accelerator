@@ -9,6 +9,7 @@ internal static class EngineProbeMain
         try
         {
             string sub = args.Length > 0 ? args[0] : null;
+            Engine.KillOrphans();
             Engine.LoadMeta();
 
             if (!string.IsNullOrEmpty(sub) && sub == "warp")
@@ -41,9 +42,36 @@ internal static class EngineProbeMain
                 Console.WriteLine("traffic=" + (totals == null ? "null" : totals[0] + "/" + totals[1]));
                 foreach (var node in list)
                 {
-                    int delay = Engine.Delay(node.Id, 15000);
+                    int delay = Engine.Delay(node.Id, 20000);
                     Console.WriteLine("delay " + node.Name + " = " + delay + " ms");
                 }
+
+                // TUN 在跑的时候，这个请求走的就是整条隧道。
+                try
+                {
+                    string trace = NetText.Get("https://www.cloudflare.com/cdn-cgi/trace", 20000);
+                    if (trace != null)
+                    {
+                        foreach (var line in trace.Replace("\r", "").Split('\n'))
+                        {
+                            if (line.StartsWith("ip=") || line.StartsWith("warp=") || line.StartsWith("colo=") || line.StartsWith("loc="))
+                                Console.WriteLine("trace " + line);
+                        }
+                    }
+                    else Console.WriteLine("trace null");
+                }
+                catch (Exception ex) { Console.WriteLine("trace FAIL " + ex.Message); }
+            }
+
+            int keep = 0;
+            if (args.Length > 2 && args[2].StartsWith("keep", StringComparison.OrdinalIgnoreCase))
+            {
+                int.TryParse(args[2].Substring(4), out keep);
+            }
+            if (keep > 0)
+            {
+                Console.WriteLine("KEEP " + keep + "s");
+                System.Threading.Thread.Sleep(keep * 1000);
             }
 
             Engine.Stop();

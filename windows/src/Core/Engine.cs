@@ -26,6 +26,20 @@ namespace Huayi.Core
         public const string WarpProxyName = "WARP 免费线路";
         public const int WarpSocksPort = 18086;
 
+        /// <summary>实测可用的 MASQUE 入口（2026-12-04 逐个体检：198.2 / 199.2 通，198.3/198.4/199.3/200.2/204.2 全超时）。
+        /// 每个入口跑一个独立 usque 实例、独立本地端口，在节点页就是一条独立线路，可单选也可交给「自动选择」测速。</summary>
+        public static readonly string[] WarpEntryIps = { "162.159.198.2", "162.159.199.2" };
+
+        public static string WarpEntryName(int index)
+        {
+            return WarpProxyName + " · 入口 " + (index + 1).ToString("00");
+        }
+
+        public static int WarpEntryPort(int index)
+        {
+            return WarpSocksPort + index;
+        }
+
         public enum Backend
         {
             Warp,
@@ -407,7 +421,7 @@ namespace Huayi.Core
 
         // ---------------- 免费线路（WARP over MASQUE） ----------------
 
-        private static Process _usque;
+        private static readonly List<Process> _usque = new List<Process>();
         private static Thread _watchdog;
         private static volatile bool _watchdogStop;
 
@@ -417,8 +431,11 @@ namespace Huayi.Core
             {
                 lock (Gate)
                 {
-                    try { return _usque != null && !_usque.HasExited; }
-                    catch { return false; }
+                    foreach (var p in _usque)
+                    {
+                        try { if (p != null && !p.HasExited) return true; } catch { }
+                    }
+                    return false;
                 }
             }
         }
@@ -484,22 +501,56 @@ namespace Huayi.Core
             EnsureWarpAccount(null);
             StopWarp();
 
-            SpawnUsque();
-            if (!WaitPort(WarpSocksPort, 25000))
+            int ready = 0;
+            for (int i = 0; i < WarpEntryIps.Length; i++)
+            {
+                try
+                {
+                    SpawnUsque(i);
+                    if (!WaitPort(WarpEntryPort(i), 20000))
+                    {
+                        Log.Warn("入口未就绪 " + WarpEntryIps[i]);
+                        continue;
+                    }
+                    // 常驻锚点：usque 空闲即拆隧道，没有锚点的话每次浏览都要重新握手、并发全超时。
+                    WarpAnchor.Start(WarpEntryPort(i));
+                    ready++;
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn("入口启动失败 " + WarpEntryIps[i] + " :: " + ex.Message);
+                }
+            }
+
+            if (ready == 0)
             {
                 StopWarp();
-                throw new InvalidOperationException("免费线路启动失败（MASQUE 端口没起来）");
+                throw new InvalidOperationException("免费线路启动失败（没有可用入口）");
             }
-            // 常驻锚点连接：usque 空闲即拆隧道，没有锚点的话每次浏览都要重新握手、并发全超时。
-            WarpAnchor.Start(WarpSocksPort);
+
             StartWatchdog();
-            Log.Info("usque 已启动 port=" + WarpSocksPort + "（锚点已挂）");
+            Log.Info("usque 已启动 " + ready + "/" + WarpEntryIps.Length + " 个入口");
         }
 
-        private static void SpawnUsque()
+        /// <summary>每个入口一份 usque 配置（只改 endpoint_v4）＋ 一个独立进程。</summary>
+        private static void SpawnUsque(int index)
         {
+            string endpoint = WarpEntryIps[index];
+            string config = Path.Combine(WarpDir, "config-" + index + ".json");
+            try
+            {
+                string text = File.ReadAllText(UsqueConfigPath);
+                text = System.Text.RegularExpressions.Regex.Replace(
+                    text, "\"endpoint_v4\"\\s*:\\s*\"[^\"]*\"", "\"endpoint_v4\": \"" + endpoint + "\"");
+                File.WriteAllText(config, text, new UTF8Encoding(false));
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException("写入口配置失败（" + endpoint + "）：" + ex.Message);
+            }
+
             var psi = new ProcessStartInfo(UsquePath,
-                "socks --always-reconnect -k 15s -p " + WarpSocksPort + " -c \"" + UsqueConfigPath + "\"");
+                "socks --always-reconnect -k 15s -p " + WarpEntryPort(index) + " -c \"" + config + "\"");
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
             psi.WorkingDirectory = WarpDir;
@@ -515,7 +566,11 @@ namespace Huayi.Core
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
 
-            lock (Gate) _usque = process;
+            lock (Gate)
+            {
+                while (_usque.Count <= index) _usque.Add(null);
+                _usque[index] = process;
+            }
         }
 
         // ---------------- 隧道看门狗 ----------------
@@ -543,26 +598,42 @@ namespace Huayi.Core
 
         private static void WatchdogLoop()
         {
-            int failures = 0;
+            int[] failures = new int[WarpEntryIps.Length];
             while (!_watchdogStop)
             {
                 for (int i = 0; i < 10 && !_watchdogStop; i++) Thread.Sleep(1000);
                 if (_watchdogStop) break;
-                if (!WarpRunning) continue;
 
-                if (SocksTunnelAlive(WarpSocksPort, 4000))
+                for (int index = 0; index < WarpEntryIps.Length; index++)
                 {
-                    failures = 0;
-                    continue;
+                    if (_watchdogStop) break;
+                    if (!EntryRunning(index)) continue;
+
+                    if (SocksTunnelAlive(WarpEntryPort(index), 4000))
+                    {
+                        failures[index] = 0;
+                        continue;
+                    }
+
+                    failures[index]++;
+                    Log.Warn("入口探活失败 " + WarpEntryIps[index] + " " + failures[index] + "/3");
+                    if (failures[index] < 3) continue;
+
+                    failures[index] = 0;
+                    try { RestartUsque(index); }
+                    catch (Exception ex) { Log.Warn("重启入口失败 " + WarpEntryIps[index] + " :: " + ex.Message); }
                 }
+            }
+        }
 
-                failures++;
-                Log.Warn("免费线路探活失败 " + failures + "/2");
-                if (failures < 2) continue;
-
-                failures = 0;
-                try { RestartUsque(); }
-                catch (Exception ex) { Log.Warn("重启免费线路失败 :: " + ex.Message); }
+        private static bool EntryRunning(int index)
+        {
+            lock (Gate)
+            {
+                if (index >= _usque.Count) return false;
+                var p = _usque[index];
+                try { return p != null && !p.HasExited; }
+                catch { return false; }
             }
         }
 
@@ -600,25 +671,26 @@ namespace Huayi.Core
                     if (head[3] == 3) stream.Read(new byte[rest[0]], 0, rest[0]);
                     stream.Read(new byte[2], 0, 2);
 
-                    var payload = Encoding.ASCII.GetBytes(
-                        "GET /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\nConnection: close\r\n\r\n");
-                    stream.Write(payload, 0, payload.Length);
-                    var buf = new byte[64];
-                    return stream.Read(buf, 0, buf.Length) > 0;
+                    // CONNECT 成功（reply=0）就认为隧道活着：别再额外发 HTTP，
+                    // 否则 WARP 对 80 端口时好时坏会被误判成“隧道死了”，触发无谓重启。
+                    return true;
                 }
             }
             catch { return false; }
         }
 
-        /// <summary>就地重启 usque（不经过 StopWarp，避免看门狗线程 join 自己）。</summary>
-        private static void RestartUsque()
+        /// <summary>就地重启某个入口的 usque（不经过 StopWarp，避免看门狗线程 join 自己）。</summary>
+        private static void RestartUsque(int index)
         {
-            Log.Warn("免费线路隧道失活，正在重启 usque…");
-            Process process;
+            Log.Warn("入口隧道失活，正在重启 " + WarpEntryIps[index] + " …");
+            Process process = null;
             lock (Gate)
             {
-                process = _usque;
-                _usque = null;
+                if (index < _usque.Count)
+                {
+                    process = _usque[index];
+                    _usque[index] = null;
+                }
             }
             try
             {
@@ -630,40 +702,42 @@ namespace Huayi.Core
             }
             catch { }
 
-            SpawnUsque();
-            if (!WaitPort(WarpSocksPort, 20000))
+            SpawnUsque(index);
+            if (!WaitPort(WarpEntryPort(index), 20000))
             {
-                Log.Warn("usque 重启后端口未就绪");
+                Log.Warn("入口重启后端口未就绪 " + WarpEntryIps[index]);
                 return;
             }
-            WarpAnchor.Start(WarpSocksPort);
-            Log.Info("usque 已重启 port=" + WarpSocksPort);
+            WarpAnchor.Start(WarpEntryPort(index));
+            Log.Info("入口已重启 " + WarpEntryIps[index] + " port=" + WarpEntryPort(index));
         }
 
         public static void StopWarp()
         {
             try { StopWatchdog(); } catch { }
-            Process process;
+            List<Process> processes;
             lock (Gate)
             {
-                process = _usque;
-                _usque = null;
+                processes = new List<Process>(_usque);
+                _usque.Clear();
             }
-            if (process == null) return;
-            try
+            foreach (var process in processes)
             {
-                if (!process.HasExited)
+                try
                 {
-                    process.Kill();
-                    process.WaitForExit(6000);
+                    if (process != null && !process.HasExited)
+                    {
+                        process.Kill();
+                        process.WaitForExit(6000);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn("停止免费线路失败 :: " + ex.Message);
                 }
             }
-            catch (Exception ex)
-            {
-                Log.Warn("停止免费线路失败 :: " + ex.Message);
-            }
-            try { WarpAnchor.Stop(); } catch { }
-            Log.Info("usque 已停止");
+            try { WarpAnchor.StopAll(); } catch { }
+            if (processes.Count > 0) Log.Info("usque 已停止（" + processes.Count + " 个入口）");
         }
 
         private static bool WaitPort(int port, int timeoutMs)
@@ -772,7 +846,8 @@ namespace Huayi.Core
             if (CurrentBackend == Backend.Warp)
             {
                 sb.AppendLine("    proxies:");
-                sb.AppendLine("      - \"" + WarpProxyName + "\"");
+                for (int i = 0; i < WarpEntryIps.Length; i++)
+                    sb.AppendLine("      - \"" + WarpEntryName(i) + "\"");
             }
             else
             {
@@ -783,7 +858,8 @@ namespace Huayi.Core
             if (CurrentBackend == Backend.Warp)
             {
                 sb.AppendLine("    proxies:");
-                sb.AppendLine("      - \"" + WarpProxyName + "\"");
+                for (int i = 0; i < WarpEntryIps.Length; i++)
+                    sb.AppendLine("      - \"" + WarpEntryName(i) + "\"");
                 sb.AppendLine("    url: http://cp.cloudflare.com/generate_204");
             }
             else
@@ -796,13 +872,16 @@ namespace Huayi.Core
 
             if (CurrentBackend == Backend.Warp)
             {
-                // 免费线路：mihomo 的出口是一条本地 socks5，也就是 usque 的 MASQUE 隧道。
+                // 免费线路：每个入口一条本地 socks5（各自一个 usque 进程），在界面上就是一条独立线路。
                 sb.AppendLine("proxies:");
-                sb.AppendLine("  - name: \"" + WarpProxyName + "\"");
-                sb.AppendLine("    type: socks5");
-                sb.AppendLine("    server: 127.0.0.1");
-                sb.AppendLine("    port: " + WarpSocksPort);
-                sb.AppendLine("    udp: true");
+                for (int i = 0; i < WarpEntryIps.Length; i++)
+                {
+                    sb.AppendLine("  - name: \"" + WarpEntryName(i) + "\"");
+                    sb.AppendLine("    type: socks5");
+                    sb.AppendLine("    server: 127.0.0.1");
+                    sb.AppendLine("    port: " + WarpEntryPort(i));
+                    sb.AppendLine("    udp: false");
+                }
                 sb.AppendLine();
             }
             else
@@ -884,6 +963,8 @@ namespace Huayi.Core
                     string v6 = Json.Str(root, "endpoint_v6");
                     if (!string.IsNullOrEmpty(v4)) list.Add(v4);
                     if (!string.IsNullOrEmpty(v6)) list.Add(v6);
+                    foreach (var ip in WarpEntryIps)
+                        if (!list.Contains(ip)) list.Add(ip);
                 }
             }
             catch (Exception ex)
@@ -1085,7 +1166,7 @@ namespace Huayi.Core
                 if (IsGroupType(type)) continue;
 
                 bool isWarp = CurrentBackend == Backend.Warp &&
-                              string.Equals(pair.Key, WarpProxyName, StringComparison.Ordinal);
+                              pair.Key.StartsWith(WarpProxyName, StringComparison.Ordinal);
                 result.Add(new Node
                 {
                     Id = "sub:" + pair.Key,

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
@@ -8,39 +9,55 @@ namespace Huayi.Core
     /// <summary>
     /// usque 的 socks 是“按需建隧道”：隧道一空闲就拆掉，下一次请求再握手 2–4 秒，
     /// 这期间 mihomo 的拨号（默认 5 秒超时）会大面积 context deadline exceeded。
-    /// 真机对比：每 2 秒来一次短请求做“锚点”，youtube 连续 6 次全 200、4 路并发全通；
-    /// 靠一条长连接反而会被 usque 的监听重启掐断。所以这里用 2 秒一次的轻量探测把隧道焐热。
+    /// 真机对比：每 2 秒来一次短请求做“锚点”，youtube 连续 6 次全 200、4 路并发全通。
+    /// 每个入口（端口）各自一条锚点线程。
     /// </summary>
     internal static class WarpAnchor
     {
-        private static Thread _thread;
-        private static volatile bool _stop;
+        private sealed class Runner
+        {
+            public volatile bool Stop;
+            public Thread Thread;
+        }
+
+        private static readonly Dictionary<int, Runner> Runners = new Dictionary<int, Runner>();
 
         public static void Start(int socksPort)
         {
-            Stop();
-            _stop = false;
-            _thread = new Thread(() => Loop(socksPort));
-            _thread.IsBackground = true;
-            _thread.Name = "warp-anchor";
-            _thread.Start();
+            Stop(socksPort);
+            var runner = new Runner();
+            runner.Thread = new Thread(() => Loop(socksPort, runner));
+            runner.Thread.IsBackground = true;
+            runner.Thread.Name = "warp-anchor-" + socksPort;
+            lock (Runners) Runners[socksPort] = runner;
+            runner.Thread.Start();
         }
 
-        public static void Stop()
+        public static void Stop(int socksPort)
         {
-            _stop = true;
-            var thread = _thread;
-            _thread = null;
-            if (thread == null) return;
-            try { thread.Join(1500); } catch { }
+            Runner runner;
+            lock (Runners)
+            {
+                if (!Runners.TryGetValue(socksPort, out runner)) return;
+                Runners.Remove(socksPort);
+            }
+            runner.Stop = true;
+            try { runner.Thread.Join(1200); } catch { }
         }
 
-        private static void Loop(int port)
+        public static void StopAll()
+        {
+            List<int> ports;
+            lock (Runners) ports = new List<int>(Runners.Keys);
+            foreach (int port in ports) Stop(port);
+        }
+
+        private static void Loop(int port, Runner runner)
         {
             var payload = Encoding.ASCII.GetBytes(
                 "GET /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\nConnection: close\r\n\r\n");
 
-            while (!_stop)
+            while (!runner.Stop)
             {
                 TcpClient tcp = null;
                 try
@@ -90,7 +107,7 @@ namespace Huayi.Core
                     try { if (tcp != null) tcp.Close(); } catch { }
                 }
 
-                for (int i = 0; i < 20 && !_stop; i++) Thread.Sleep(100);
+                for (int i = 0; i < 20 && !runner.Stop; i++) Thread.Sleep(100);
             }
         }
 
