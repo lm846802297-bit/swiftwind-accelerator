@@ -18,6 +18,7 @@ namespace Huayi.Core
     public static class Engine
     {
         public const int ApiPort = 9097;
+        public const int MixPort = 7890;
         public const string GroupName = "节点选择";
         public const string AutoGroupName = "自动选择";
 
@@ -505,7 +506,9 @@ namespace Huayi.Core
                 StopWarp();
                 throw new InvalidOperationException("免费线路启动失败（MASQUE 端口没起来）");
             }
-            Log.Info("usque 已启动 port=" + WarpSocksPort);
+            // 常驻锚点连接：usque 空闲即拆隧道，没有锚点的话每次浏览都要重新握手、并发全超时。
+            WarpAnchor.Start(WarpSocksPort);
+            Log.Info("usque 已启动 port=" + WarpSocksPort + "（锚点已挂）");
         }
 
         public static void StopWarp()
@@ -529,6 +532,7 @@ namespace Huayi.Core
             {
                 Log.Warn("停止免费线路失败 :: " + ex.Message);
             }
+            try { WarpAnchor.Stop(); } catch { }
             Log.Info("usque 已停止");
         }
 
@@ -589,9 +593,12 @@ namespace Huayi.Core
         public static void WriteConfig(bool tun, bool global, string selected)
         {
             var sb = new StringBuilder();
-            sb.AppendLine("mixed-port: 7890");
+            sb.AppendLine("mixed-port: " + MixPort);
             sb.AppendLine("allow-lan: false");
-            sb.AppendLine("mode: " + (global ? "global" : "rule"));
+            // 永远 rule 模式：mihomo 的 global 模式会无视 rules、把全部流量交给 GLOBAL 组，
+            // 实测直接连出去（warp=off、dial i/o timeout），是「连上反而断网」的根源。
+            // 「全局连接」用配置文件里的 MATCH,节点选择 表达。
+            sb.AppendLine("mode: rule");
             sb.AppendLine("log-level: warning");
             sb.AppendLine("ipv6: false");
             sb.AppendLine("external-controller: 127.0.0.1:" + ApiPort);
@@ -687,17 +694,77 @@ namespace Huayi.Core
                 sb.AppendLine();
             }
             sb.AppendLine("rules:");
+            // 内网/回环永远直连：TUN 一开，局域网设备（10.x / 192.168.x）也会被吸进隧道。
+            sb.AppendLine("  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve");
+            sb.AppendLine("  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve");
+            sb.AppendLine("  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve");
+            sb.AppendLine("  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve");
+            sb.AppendLine("  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve");
+            if (CurrentBackend == Backend.Warp)
+            {
+                // usque 自己要连 MASQUE 入口，而入口是公网 IP。TUN 一开，这条连接也会被
+                // 抓回 mihomo → socks5 → usque，绕成死循环（实测表现为延迟 -1、trace 超时）。
+                // 所以入口 IP 必须先直连。
+                foreach (var ip in WarpEndpoints())
+                {
+                    string cidr = ip.IndexOf(':') >= 0
+                        ? "IP-CIDR6," + ip + "/128"
+                        : "IP-CIDR," + ip + "/32";
+                    sb.AppendLine("  - " + cidr + ",DIRECT,no-resolve");
+                }
+            }
             if (!global && File.Exists(GeoPath))
             {
-                sb.AppendLine("  - GEOIP,CN,DIRECT,no-resolve");
+                // fake-ip 模式下 no-resolve 的 GEOIP 永远命中不了，国内站会被全扔进隧道（实测百度 3s+）。
+                // 这里改用常见国内域名 + 解析后 GEOIP，保证国内直连。
+                foreach (var domain in CnDomains())
+                    sb.AppendLine("  - DOMAIN-SUFFIX," + domain + ",DIRECT");
+                sb.AppendLine("  - GEOIP,CN,DIRECT");
             }
             sb.AppendLine("  - MATCH," + GroupName);
 
             File.WriteAllText(ConfigPath, sb.ToString(), new UTF8Encoding(false));
         }
 
-        private static string Secret()
+        /// <summary>常见国内域名，直接判直连（不依赖 GeoSite.dat）。</summary>
+        private static IEnumerable<string> CnDomains()
         {
+            return new[]
+            {
+                "cn", "baidu.com", "bdstatic.com", "qq.com", "qpic.cn", "qlogo.cn", "gtimg.cn",
+                "weixin.qq.com", "wechat.com", "tencent.com", "alipay.com", "taobao.com", "tmall.com",
+                "alicdn.com", "aliyun.com", "alibaba.com", "jd.com", "360buyimg.com", "bilibili.com",
+                "hdslb.com", "bilivideo.com", "douyin.com", "doubao.com", "feishu.cn", "feishu.net",
+                "zijieapi.com", "bytedance.com", "zhihu.com", "zhimg.com", "163.com", "126.net",
+                "sina.com.cn", "weibo.com", "weibo.cn", "xiaomi.com", "mi.com", "huawei.com",
+                "hicloud.com", "csdn.net", "gitee.com", "kuaishou.com", "meituan.com", "dianping.com",
+                "pinduoduo.com", "yangkeduo.com", "ctrip.com", "12306.cn", "amap.com", "autonavi.com"
+            };
+        }
+        /// <summary>MASQUE 入口 IP（注册时写进 usque config.json），用来生成直连规则。</summary>
+        private static List<string> WarpEndpoints()
+        {
+            var list = new List<string>();
+            try
+            {
+                if (File.Exists(UsqueConfigPath))
+                {
+                    var root = Json.ParseObject(File.ReadAllText(UsqueConfigPath));
+                    string v4 = Json.Str(root, "endpoint_v4");
+                    string v6 = Json.Str(root, "endpoint_v6");
+                    if (!string.IsNullOrEmpty(v4)) list.Add(v4);
+                    if (!string.IsNullOrEmpty(v6)) list.Add(v6);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("读取 MASQUE 入口失败 :: " + ex.Message);
+            }
+            if (list.Count == 0) list.Add("162.159.198.2");
+            return list;
+        }
+
+        private static string Secret()        {
             string path = Path.Combine(Dir, "secret.txt");
             try
             {
@@ -763,7 +830,7 @@ namespace Huayi.Core
             {
                 try { SelectProxy(selected); } catch { }
             }
-            Log.Info("mihomo 启动 tun=" + tun + " mode=" + (global ? "global" : "rule") + " backend=" + CurrentBackend);
+            Log.Info("mihomo 启动 tun=" + tun + " rules=" + (global ? "all-proxy" : "smart") + " backend=" + CurrentBackend);
         }
 
         public static void Stop()
@@ -960,8 +1027,9 @@ namespace Huayi.Core
 
         public static void SetMode(bool global)
         {
-            try { Api("PATCH", "/configs", "{\"mode\":\"" + (global ? "global" : "rule") + "\"}"); }
-            catch (Exception ex) { Log.Warn("切换模式失败 :: " + ex.Message); }
+            // 不再热切 mode：mihomo 的 global 模式绕过规则直连，等于把流量丢出隧道。
+            // 智能/全局只由配置里的规则表达，切换时重写配置并重启内核（见 AppController）。
+            Log.Info("模式变更交给配置重写：global=" + global + "（忽略热切换）");
         }
 
         /// <summary>累计上下行字节（内核启动至今）。</summary>

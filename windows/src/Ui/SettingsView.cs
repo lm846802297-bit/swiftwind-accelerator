@@ -58,10 +58,10 @@ namespace Huayi.Ui
             // 连接方式
             y = Group(g, "连接方式", y);
             y = ChoiceRow(g, new RectangleF(_area.X, y, rowW, Theme.Px(56)), "智能连接",
-                "国内站点直连，海外站点走 VPN", C.SmartMode, "set.smart");
+                AppController.ProxyMode ? "国内直连，海外走代理" : "国内站点直连，海外站点走 VPN", C.SmartMode, "set.smart");
             y += Theme.Px(8);
             y = ChoiceRow(g, new RectangleF(_area.X, y, rowW, Theme.Px(56)), "全局连接",
-                "全部应用流量都走系统 VPN", !C.SmartMode, "set.global");
+                AppController.ProxyMode ? "所有请求都交给代理，系统层不拦流量" : "全部应用流量都走系统 VPN", !C.SmartMode, "set.global");
             y += Theme.Px(14);
 
             // 稳定性
@@ -82,10 +82,15 @@ namespace Huayi.Ui
             y += Theme.Px(14);
 
             // 权限
+            bool needAdmin = !AppController.ProxyMode;
+            string adminSub = Tunnel.IsElevated
+                ? "已获得，可以创建和关闭 TUN 虚拟网卡"
+                : (needAdmin ? "全局接管（TUN）需要管理员" : "免费线路走系统代理，不需要管理员");
             y = Group(g, "系统权限", y);
             y = ActionRow(g, new RectangleF(_area.X, y, rowW, Theme.Px(64)), "管理员权限",
-                Tunnel.IsElevated ? "已获得，可以创建和关闭 TUN 虚拟网卡" : "当前为普通权限，TUN 模式不可用",
-                Tunnel.IsElevated ? "已获得" : "以管理员重启", Tunnel.IsElevated, "set.elevate");
+                adminSub,
+                Tunnel.IsElevated ? "已获得" : (needAdmin ? "以管理员重启" : "不需要"),
+                Tunnel.IsElevated, "set.elevate");
             y += Theme.Px(14);
 
             // 关于

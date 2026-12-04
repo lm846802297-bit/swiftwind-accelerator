@@ -27,7 +27,7 @@ namespace Huayi.Ui
             var global = new RectangleF(pad + pillW + gap, y, pillW, Theme.Px(74));
 
             Draw.Pill(g, smart, "智能连接", "国内直连 · 外网代理", C.SmartMode, HoverId == "mode.smart");
-            Draw.Pill(g, global, "全局连接", "全部应用走 VPN", !C.SmartMode, HoverId == "mode.global");
+            Draw.Pill(g, global, "全局连接", AppController.ProxyMode ? "所有请求走代理" : "全部应用走 VPN", !C.SmartMode, HoverId == "mode.global");
             Add("mode.smart", smart);
             Add("mode.global", global);
 
@@ -52,10 +52,10 @@ namespace Huayi.Ui
             Theme.Text(g, C.Subline, Theme.F(11.5f, false), up ? Theme.Mint : Theme.TextSec,
                 new RectangleF(pad, circle.Bottom + Theme.Px(48), w - pad * 2, Theme.Px(22)), StringAlignment.Center);
 
-            if (!Tunnel.IsElevated)
+            if (!Tunnel.IsElevated && !AppController.ProxyMode)
             {
                 var warn = new RectangleF(pad, circle.Bottom + Theme.Px(72), w - pad * 2, Theme.Px(20));
-                Theme.Text(g, "当前非管理员运行 · 点击此处以管理员身份重启", Theme.F(10f, false), Theme.Gold,
+                Theme.Text(g, "全局接管需要管理员 · 点击此处以管理员身份重启", Theme.F(10f, false), Theme.Gold,
                     warn, StringAlignment.Center);
                 Add("elevate", warn);
             }
@@ -86,7 +86,7 @@ namespace Huayi.Ui
                     new RectangleF(pad, h - Theme.Px(150), w - pad * 2, Theme.Px(18)), StringAlignment.Center);
             }
 
-            Theme.Text(g, "节点来自你的订阅 · mihomo 内核 · TUN 全局接管", Theme.F(9.5f, false),
+            Theme.Text(g, AppController.ProxyMode ? "免费线路 · 系统代理模式 · 不接管系统网络" : "节点来自你的订阅 · mihomo 内核 · TUN 全局接管", Theme.F(9.5f, false),
                 Color.FromArgb(0x88, 0xB8, 0x9B, 0xAD),
                 new RectangleF(pad, h - Theme.Px(30), w - pad * 2, Theme.Px(18)), StringAlignment.Center);
         }
@@ -258,7 +258,7 @@ namespace Huayi.Ui
             }
             if (hot.Id == "power")
             {
-                if (!Tunnel.IsElevated)
+                if (!Tunnel.IsElevated && !AppController.ProxyMode)
                 {
                     Prompt.Elevate();
                     return;

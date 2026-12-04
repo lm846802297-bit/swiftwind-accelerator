@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -313,7 +314,39 @@ namespace Huayi.Core
         public static TraceInfo Fetch(int timeoutMs)
         {
             string text = NetText.Get(Url, timeoutMs);
+            return Parse(text);
+        }
+
+        /// <summary>经本地 mihomo 的混合端口查出口（代理模式下用它判断是否真的走了隧道）。</summary>
+        public static TraceInfo FetchVia(int port, int timeoutMs)
+        {
+            string text = null;
+            try
+            {
+                var request = (HttpWebRequest)WebRequest.Create(Url);
+                request.Proxy = new WebProxy("http://127.0.0.1:" + port);
+                request.Timeout = timeoutMs;
+                request.ReadWriteTimeout = timeoutMs;
+                request.KeepAlive = false;
+                request.UserAgent = "HuayiAccelerator/2.1 (Windows)";
+                using (var response = (HttpWebResponse)request.GetResponse())
+                using (var stream = response.GetResponseStream())
+                using (var reader = new StreamReader(stream, Encoding.UTF8))
+                {
+                    text = reader.ReadToEnd();
+                }
+            }
+            catch
+            {
+                return null;
+            }
+            return Parse(text);
+        }
+
+        private static TraceInfo Parse(string text)
+        {
             var info = new TraceInfo { Raw = text };
+            if (string.IsNullOrEmpty(text)) return info;
             foreach (var line in text.Replace("\r\n", "\n").Split('\n'))
             {
                 int eq = line.IndexOf('=');

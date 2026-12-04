@@ -59,8 +59,8 @@ namespace Huayi.Core
             SmartMode = smart;
             Save();
             Notify();
-            if (Engine.Running) Engine.SetMode(!smart);
-            if (Phase == TunnelPhase.Up)
+            // 智能/全局只体现在内核配置的规则里，必须重写配置并重启内核，不能再热切 mode。
+            if (Phase == TunnelPhase.Up || Phase == TunnelPhase.Starting || Engine.Running)
             {
                 Subline = "连接方式已切换，正在按新规则重连…";
                 Notify();
@@ -83,7 +83,17 @@ namespace Huayi.Core
             _timer = new Timer(OnTick, null, 1000, 1000);
             Engine.LoadMeta();
             Engine.KillOrphans();
+            SystemProxy.RestoreLeftover();
             KernelStatus = Engine.Installed ? "已安装" : "未安装";
+        }
+
+        /// <summary>
+        /// 免费线路只开系统代理：不建 TUN、不改路由，最坏情况是没加速，不会把整台机器网络掐掉。
+        /// 订阅节点才需要 TUN 全量接管。
+        /// </summary>
+        public static bool ProxyMode
+        {
+            get { return Engine.CurrentBackend == Engine.Backend.Warp; }
         }
 
         public bool Busy { get { return Volatile.Read(ref _busy) != 0; } }
@@ -382,10 +392,10 @@ namespace Huayi.Core
                 SetStatus("缺少内核", "请到设置页安装 mihomo 内核后再连接");
                 return;
             }
-            if (!Engine.IsElevated)
+            if (!ProxyMode && !Engine.IsElevated)
             {
                 Volatile.Write(ref _busy, 0);
-                SetStatus("需要管理员权限", "点击此处以管理员身份重启");
+                SetStatus("需要管理员权限", "全局接管（TUN）需要管理员：点击此处以管理员身份重启");
                 return;
             }
             if (!Engine.HasSource)
@@ -459,9 +469,12 @@ namespace Huayi.Core
                             last = ex;
                             Log.Warn("连接失败 " + node.Name + " :: " + ex.Message);
                         }
+                        try { SystemProxy.Disable(); } catch { }
                         try { Engine.Stop(); } catch { }
                     }
 
+                    // 全部线路都失败：确保系统回到直连，别把用户网卡死。
+                    try { SystemProxy.Disable(); } catch { }
                     Phase = TunnelPhase.Down;
                     Headline = "连接失败";
                     Subline = ExplainFailure(last);
@@ -498,10 +511,12 @@ namespace Huayi.Core
 
         private TraceInfo Attempt(Node node)
         {
-            Engine.Start(true, !SmartMode, node.Id);
+            // 关键安全顺序：校验通过之前绝不开系统代理。把死代理留给系统 = 用户整台上不了网。
+            if (ProxyMode) { try { SystemProxy.Disable(); } catch { } }
+            Engine.Start(!ProxyMode, !SmartMode, node.Id);
 
-            // 真实数据面校验：请求 Cloudflare trace，出口 IP 变了才认为连通。
-            // 免费线路（MASQUE）冷启动要 5–10 秒，留够窗口。
+            // 真实数据面校验：统一走内核混合端口（和系统代理开没开无关），
+            // 出口 IP 变了才认为连通。免费线路（MASQUE）冷启动要 5–10 秒。
             DateTime deadline = DateTime.Now.AddSeconds(30);
             Exception last = null;
             while (DateTime.Now < deadline)
@@ -513,8 +528,12 @@ namespace Huayi.Core
                 }
                 try
                 {
-                    var trace = Trace.Fetch(2500);
-                    if (trace != null && !string.IsNullOrEmpty(trace.Ip) && DataPlaneOk(node, trace)) return trace;
+                    var trace = Trace.FetchVia(Engine.MixPort, 6000);
+                    if (trace != null && !string.IsNullOrEmpty(trace.Ip) && DataPlaneOk(node, trace))
+                    {
+                        if (ProxyMode) SystemProxy.Enable(Engine.MixPort);
+                        return trace;
+                    }
                     last = new InvalidOperationException("出口未切换到隧道（warp=" +
                         (trace == null ? "?" : trace.Warp) + " ip=" + (trace == null ? "?" : trace.Ip) + "）");
                 }
@@ -524,8 +543,18 @@ namespace Huayi.Core
                 }
                 Thread.Sleep(500);
             }
+
+            // 没验通就收摊：撤掉代理、停掉内核，绝不留半连接状态。
             Log.Warn("数据面校验超时 " + node.Name + " :: " + (last == null ? "" : last.Message));
+            try { SystemProxy.Disable(); } catch { }
+            try { Engine.Stop(); } catch { }
             return null;
+        }
+
+        /// <summary>代理模式走 7890 查出口；TUN 模式直连查（已被接管）。</summary>
+        private static TraceInfo FetchTrace()
+        {
+            return ProxyMode ? Trace.FetchVia(Engine.MixPort, 6000) : Trace.Fetch(2500);
         }
 
         /// <summary>
@@ -575,6 +604,7 @@ namespace Huayi.Core
 
             Task.Run(() =>
             {
+                try { SystemProxy.Disable(); } catch { }
                 try { Engine.Stop(); }
                 catch (Exception ex) { Log.Warn("断开失败 :: " + ex.Message); }
 
@@ -649,7 +679,7 @@ namespace Huayi.Core
                     }
                     try
                     {
-                        var trace = Trace.Fetch(4000);
+                        var trace = FetchTrace();
                         if (trace == null || string.IsNullOrEmpty(trace.Ip)) throw new InvalidOperationException("空响应");
                         _heartbeatFailures = 0;
                         if (ActiveNode != null)
@@ -691,6 +721,8 @@ namespace Huayi.Core
             }
 
             Log.Warn("触发自动换线 -> " + (nextId ?? "none"));
+            // 换线前先把系统代理撤掉：否则换线窗口里所有联网应用都指向一个没人听的端口。
+            try { SystemProxy.Disable(); } catch { }
             try { Engine.Stop(); } catch { }
             Phase = TunnelPhase.Down;
 
@@ -716,7 +748,7 @@ namespace Huayi.Core
                 Thread.Sleep(2000);
                 try
                 {
-                    var trace = ActiveNode == null ? Trace.Fetch(4000) : Trace.Fetch(4000);
+                    var trace = FetchTrace();
                     if (trace != null && !string.IsNullOrEmpty(trace.Ip))
                     {
                         if (ActiveNode != null)
@@ -749,6 +781,7 @@ namespace Huayi.Core
         public void Shutdown()
         {
             try { _timer.Dispose(); } catch { }
+            try { SystemProxy.Disable(); } catch { }
             try { Engine.Stop(); } catch { }
             try { Tunnel.UninstallSilently(); } catch { }
         }

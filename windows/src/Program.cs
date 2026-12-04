@@ -10,7 +10,7 @@ namespace Huayi
 {
     internal static class Program
     {
-        public const string Version = "2.1.0";
+        public const string Version = "2.2.0";
         private static Mutex _mutex;
         public static Icon AppIcon;
 
@@ -56,6 +56,12 @@ namespace Huayi
             {
                 var ex = e.ExceptionObject as Exception;
                 if (ex != null) Log.Error("未处理异常", ex);
+                try { SystemProxy.Disable(); } catch { }
+            };
+            // 进程退出兜底：无论正常关闭、崩溃还是被注销，都把系统代理还原，绝不留给用户一个死代理。
+            AppDomain.CurrentDomain.ProcessExit += (s, e) =>
+            {
+                try { SystemProxy.Disable(); } catch { }
             };
 
             Log.Info("===== 花意加速器 Windows v" + Version + " 启动 =====");

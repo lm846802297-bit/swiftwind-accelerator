@@ -117,6 +117,10 @@ namespace Huayi.Ui
 
             Theme.PaintBackdrop(g, ClientRectangle, false);
 
+            // 轨道区域按当前客户区实时计算（窗口尺寸在启动后会变，缓存值会把页脚画到窗外）
+            _railArea = new RectangleF(0, Theme.Px(TitleHeight), Theme.Px(RailWidth),
+                ClientSize.Height - Theme.Px(TitleHeight));
+
             // 左侧轨道
             using (var brush = new SolidBrush(Color.FromArgb(0x66, 0x12, 0x08, 0x18)))
             {
@@ -238,11 +242,12 @@ namespace Huayi.Ui
                 y += Theme.Px(52);
             }
 
-            // 底部信息
-            Theme.Text(g, "订阅节点 · mihomo", Theme.F(9.5f, false), Color.FromArgb(0x88, 0xB8, 0x9B, 0xAD),
-                new RectangleF(Theme.Px(16), _railArea.Bottom - Theme.Px(60), Theme.Px(160), Theme.Px(18)));
+            // 底部信息（页脚贴轨道底部，随窗口高度实时定位）
+            string foot = AppController.ProxyMode ? "免费线路 · 系统代理" : "订阅节点 · mihomo";
+            Theme.Text(g, foot, Theme.F(9.5f, false), Color.FromArgb(0x88, 0xB8, 0x9B, 0xAD),
+                new RectangleF(Theme.Px(16), _railArea.Bottom - Theme.Px(74), Theme.Px(160), Theme.Px(18)));
             Theme.Text(g, "v" + Program.Version, Theme.F(9.5f, false), Color.FromArgb(0x88, 0xB8, 0x9B, 0xAD),
-                new RectangleF(Theme.Px(16), _railArea.Bottom - Theme.Px(40), Theme.Px(160), Theme.Px(18)));
+                new RectangleF(Theme.Px(16), _railArea.Bottom - Theme.Px(56), Theme.Px(160), Theme.Px(18)));
         }
 
         private void PaintNavIcon(Graphics g, RectangleF rect, int index, Color color)
