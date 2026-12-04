@@ -21,6 +21,18 @@ namespace Huayi.Core
         public const string GroupName = "节点选择";
         public const string AutoGroupName = "自动选择";
 
+        /// <summary>免费线路：WARP over MASQUE（TCP 443），不需要订阅。</summary>
+        public const string WarpProxyName = "WARP 免费线路";
+        public const int WarpSocksPort = 18086;
+
+        public enum Backend
+        {
+            Warp,
+            Subscription
+        }
+
+        public static Backend CurrentBackend { get; private set; }
+
         public static string Dir
         {
             get
@@ -38,6 +50,21 @@ namespace Huayi.Core
         public static string GeoPath { get { return Path.Combine(Dir, "geoip.metadb"); } }
         public static string CoreLogPath { get { return Path.Combine(Dir, "core.log"); } }
         public static string MetaPath { get { return Path.Combine(Dir, "engine.txt"); } }
+
+        public static string WarpDir
+        {
+            get
+            {
+                var dir = Path.Combine(Paths.DataDir, "usque");
+                Directory.CreateDirectory(dir);
+                return dir;
+            }
+        }
+
+        public static string UsquePath { get { return Path.Combine(WarpDir, "usque.exe"); } }
+        public static string UsqueConfigPath { get { return Path.Combine(WarpDir, "config.json"); } }
+        public static string UsqueLogPath { get { return Path.Combine(WarpDir, "usque.log"); } }
+        public static bool WarpInstalled { get { return File.Exists(UsquePath); } }
 
         public static bool Installed { get { return File.Exists(CorePath) && File.Exists(WintunPath); } }
         public static bool IsElevated { get { return Tunnel.IsElevated; } }
@@ -72,11 +99,17 @@ namespace Huayi.Core
         {
             try
             {
+                CurrentBackend = File.Exists(SubPath) ? Backend.Subscription : Backend.Warp;
                 if (!File.Exists(MetaPath)) return;
                 var lines = File.ReadAllLines(MetaPath);
+                if (lines.Length >= 1)
+                {
+                    string head = lines[0].Trim();
+                    CurrentBackend = head == "warp" ? Backend.Warp : Backend.Subscription;
+                    SubscriptionFromFile = head == "file";
+                }
                 if (lines.Length >= 2)
                 {
-                    SubscriptionFromFile = lines[0].Trim() == "file";
                     SubscriptionUrl = lines[1].Trim();
                 }
                 if (File.Exists(SubPath))
@@ -91,19 +124,41 @@ namespace Huayi.Core
             }
         }
 
+        /// <summary>切到免费线路（不需要订阅）。</summary>
+        public static void UseWarp()
+        {
+            CurrentBackend = Backend.Warp;
+            SaveMeta();
+            Log.Info("线路来源切换为 WARP 免费线路");
+        }
+
+        public static void UseSubscription()
+        {
+            CurrentBackend = Backend.Subscription;
+            SaveMeta();
+        }
+
         private static void SaveMeta()
         {
             try
             {
+                string head = CurrentBackend == Backend.Warp
+                    ? "warp"
+                    : (SubscriptionFromFile ? "file" : "url");
                 File.WriteAllText(MetaPath,
-                    (SubscriptionFromFile ? "file" : "url") + Environment.NewLine +
-                    (SubscriptionUrl ?? "") + Environment.NewLine,
+                    head + Environment.NewLine + (SubscriptionUrl ?? "") + Environment.NewLine,
                     new UTF8Encoding(false));
             }
             catch (Exception ex)
             {
                 Log.Warn("保存引擎配置失败 :: " + ex.Message);
             }
+        }
+
+        /// <summary>当前有没有可用的节点来源。</summary>
+        public static bool HasSource
+        {
+            get { return CurrentBackend == Backend.Warp ? WarpInstalled : HasSubscription; }
         }
 
         /// <summary>
@@ -139,6 +194,7 @@ namespace Huayi.Core
             string block = ExtractProxies(yaml);
             if (block == null) throw new InvalidOperationException("订阅里没有可解析的 proxies 段");
             NodeCount = CountNodes(block);
+            CurrentBackend = Backend.Subscription;
             SaveMeta();
 
             Log.Info("导入订阅 节点数=" + NodeCount + " 来源=" + (isUrl ? "链接" : "粘贴"));
@@ -208,17 +264,23 @@ namespace Huayi.Core
         /// <summary>清掉上次异常退出留下的内核进程（只认我们自己目录里的那一份）。</summary>
         public static void KillOrphans()
         {
+            KillOrphanByPath("mihomo", CorePath);
+            KillOrphanByPath("usque", UsquePath);
+        }
+
+        private static void KillOrphanByPath(string name, string expected)
+        {
             try
             {
-                foreach (var process in Process.GetProcessesByName("mihomo"))
+                foreach (var process in Process.GetProcessesByName(name))
                 {
                     try
                     {
                         string path = process.MainModule == null ? null : process.MainModule.FileName;
-                        if (!string.Equals(path, CorePath, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (!string.Equals(path, expected, StringComparison.OrdinalIgnoreCase)) continue;
                         process.Kill();
                         process.WaitForExit(3000);
-                        Log.Info("清理残留内核 pid=" + process.Id);
+                        Log.Info("清理残留进程 " + name + " pid=" + process.Id);
                     }
                     catch { }
                     finally { try { process.Dispose(); } catch { } }
@@ -226,7 +288,7 @@ namespace Huayi.Core
             }
             catch (Exception ex)
             {
-                Log.Warn("清理残留内核失败 :: " + ex.Message);
+                Log.Warn("清理残留进程失败 :: " + ex.Message);
             }
         }
 
@@ -342,6 +404,182 @@ namespace Huayi.Core
             }
         }
 
+        // ---------------- 免费线路（WARP over MASQUE） ----------------
+
+        private static Process _usque;
+
+        public static bool WarpRunning
+        {
+            get
+            {
+                lock (Gate)
+                {
+                    try { return _usque != null && !_usque.HasExited; }
+                    catch { return false; }
+                }
+            }
+        }
+
+        /// <summary>
+        /// 下载 usque（单文件 MASQUE 客户端）。WARP 的 WireGuard UDP 入口被墙，
+        /// 但同一套 WARP 体系还能走 TCP 443 上的 MASQUE，这条路在国内是通的。
+        /// </summary>
+        public static bool TryInstallWarp(Action<string> progress)
+        {
+            if (WarpInstalled) return true;
+            if (!IsElevated) throw new InvalidOperationException("安装免费线路需要管理员权限");
+
+            if (progress != null) progress("正在下载免费线路组件（约 13 MB）…");
+            string zip = Path.Combine(Path.GetTempPath(), "usque.zip");
+            DownloadFromMirrors(
+                "https://github.com/Diniboy1123/usque/releases/download/v4.2.1/usque_4.2.1_windows_amd64.zip",
+                zip);
+
+            if (progress != null) progress("正在解压…");
+            ExtractSingle(zip, "usque.exe", UsquePath);
+            try { File.Delete(zip); } catch { }
+
+            Log.Info("usque 安装完成 installed=" + WarpInstalled);
+            return WarpInstalled;
+        }
+
+        /// <summary>首次使用前注册一个 WARP 免费设备（写 config.json）。</summary>
+        public static void EnsureWarpAccount(Action<string> progress)
+        {
+            if (File.Exists(UsqueConfigPath)) return;
+            if (!WarpInstalled) throw new InvalidOperationException("未安装免费线路组件");
+
+            if (progress != null) progress("正在注册 WARP 免费账号…");
+            var psi = new ProcessStartInfo(UsquePath, "register --accept-tos -c \"" + UsqueConfigPath + "\"");
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.WorkingDirectory = WarpDir;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            ClearProxyEnv(psi);
+
+            string output;
+            using (var p = Process.Start(psi))
+            {
+                output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
+                if (!p.WaitForExit(60000))
+                {
+                    try { p.Kill(); } catch { }
+                    throw new InvalidOperationException("WARP 账号注册超时");
+                }
+            }
+            AppendUsqueLog(output);
+
+            if (!File.Exists(UsqueConfigPath))
+                throw new InvalidOperationException("WARP 账号注册失败" + (string.IsNullOrEmpty(output) ? "" : "：" + Tail(output, 120)));
+            Log.Info("WARP 免费账号已注册");
+        }
+
+        private static void StartWarp()
+        {
+            if (!WarpInstalled) throw new InvalidOperationException("未安装免费线路组件");
+            EnsureWarpAccount(null);
+            StopWarp();
+
+            var psi = new ProcessStartInfo(UsquePath,
+                "socks -p " + WarpSocksPort + " -c \"" + UsqueConfigPath + "\"");
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.WorkingDirectory = WarpDir;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            ClearProxyEnv(psi);
+
+            var process = new Process();
+            process.StartInfo = psi;
+            process.OutputDataReceived += (s, e) => AppendUsqueLog(e.Data);
+            process.ErrorDataReceived += (s, e) => AppendUsqueLog(e.Data);
+            process.Start();
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+
+            lock (Gate) _usque = process;
+
+            if (!WaitPort(WarpSocksPort, 25000))
+            {
+                StopWarp();
+                throw new InvalidOperationException("免费线路启动失败（MASQUE 端口没起来）");
+            }
+            Log.Info("usque 已启动 port=" + WarpSocksPort);
+        }
+
+        public static void StopWarp()
+        {
+            Process process;
+            lock (Gate)
+            {
+                process = _usque;
+                _usque = null;
+            }
+            if (process == null) return;
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill();
+                    process.WaitForExit(6000);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("停止免费线路失败 :: " + ex.Message);
+            }
+            Log.Info("usque 已停止");
+        }
+
+        private static bool WaitPort(int port, int timeoutMs)
+        {
+            var deadline = DateTime.Now.AddMilliseconds(timeoutMs);
+            while (DateTime.Now < deadline)
+            {
+                try
+                {
+                    using (var client = new System.Net.Sockets.TcpClient())
+                    {
+                        var task = client.ConnectAsync("127.0.0.1", port);
+                        if (task.Wait(500) && client.Connected) return true;
+                    }
+                }
+                catch { }
+                Thread.Sleep(300);
+            }
+            return false;
+        }
+
+        private static void ClearProxyEnv(ProcessStartInfo psi)
+        {
+            try { psi.EnvironmentVariables.Remove("HTTP_PROXY"); } catch { }
+            try { psi.EnvironmentVariables.Remove("HTTPS_PROXY"); } catch { }
+            try { psi.EnvironmentVariables.Remove("ALL_PROXY"); } catch { }
+            try { psi.EnvironmentVariables.Remove("http_proxy"); } catch { }
+            try { psi.EnvironmentVariables.Remove("https_proxy"); } catch { }
+        }
+
+        private static void AppendUsqueLog(string line)
+        {
+            if (string.IsNullOrEmpty(line)) return;
+            try
+            {
+                var info = new FileInfo(UsqueLogPath);
+                if (info.Exists && info.Length > 256 * 1024) File.WriteAllText(UsqueLogPath, "");
+                File.AppendAllText(UsqueLogPath,
+                    DateTime.Now.ToString("HH:mm:ss") + "  " + line + Environment.NewLine,
+                    new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        private static string Tail(string text, int max)
+        {
+            text = (text ?? "").Trim().Replace("\r", " ").Replace("\n", " ");
+            return text.Length <= max ? text : text.Substring(text.Length - max);
+        }
+
         // ---------------- 配置 ----------------
 
         /// <summary>
@@ -394,29 +632,60 @@ namespace Huayi.Core
             sb.AppendLine("proxy-groups:");
             sb.AppendLine("  - name: " + GroupName);
             sb.AppendLine("    type: select");
-            sb.AppendLine("    include-all: true");
+            if (CurrentBackend == Backend.Warp)
+            {
+                sb.AppendLine("    proxies:");
+                sb.AppendLine("      - \"" + WarpProxyName + "\"");
+            }
+            else
+            {
+                sb.AppendLine("    include-all: true");
+            }
             sb.AppendLine("  - name: " + AutoGroupName);
             sb.AppendLine("    type: url-test");
-            sb.AppendLine("    include-all: true");
-            sb.AppendLine("    url: http://www.gstatic.com/generate_204");
+            if (CurrentBackend == Backend.Warp)
+            {
+                sb.AppendLine("    proxies:");
+                sb.AppendLine("      - \"" + WarpProxyName + "\"");
+                sb.AppendLine("    url: http://cp.cloudflare.com/generate_204");
+            }
+            else
+            {
+                sb.AppendLine("    include-all: true");
+                sb.AppendLine("    url: http://www.gstatic.com/generate_204");
+            }
             sb.AppendLine("    interval: 300");
             sb.AppendLine();
 
-            string proxies = null;
-            try
+            if (CurrentBackend == Backend.Warp)
             {
-                if (File.Exists(SubPath)) proxies = ExtractProxies(File.ReadAllText(SubPath));
+                // 免费线路：mihomo 的出口是一条本地 socks5，也就是 usque 的 MASQUE 隧道。
+                sb.AppendLine("proxies:");
+                sb.AppendLine("  - name: \"" + WarpProxyName + "\"");
+                sb.AppendLine("    type: socks5");
+                sb.AppendLine("    server: 127.0.0.1");
+                sb.AppendLine("    port: " + WarpSocksPort);
+                sb.AppendLine("    udp: true");
+                sb.AppendLine();
             }
-            catch (Exception ex)
+            else
             {
-                Log.Warn("读取订阅失败 :: " + ex.Message);
-            }
-            if (string.IsNullOrEmpty(proxies))
-                throw new InvalidOperationException("订阅里没有可用节点，请重新导入");
+                string proxies = null;
+                try
+                {
+                    if (File.Exists(SubPath)) proxies = ExtractProxies(File.ReadAllText(SubPath));
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn("读取订阅失败 :: " + ex.Message);
+                }
+                if (string.IsNullOrEmpty(proxies))
+                    throw new InvalidOperationException("订阅里没有可用节点，请重新导入");
 
-            sb.AppendLine("proxies:");
-            sb.AppendLine(proxies);
-            sb.AppendLine();
+                sb.AppendLine("proxies:");
+                sb.AppendLine(proxies);
+                sb.AppendLine();
+            }
             sb.AppendLine("rules:");
             if (!global && File.Exists(GeoPath))
             {
@@ -449,43 +718,52 @@ namespace Huayi.Core
         {
             if (!Installed) throw new InvalidOperationException("未安装 mihomo 内核");
             if (tun && !IsElevated) throw new InvalidOperationException("创建 TUN 需要管理员权限");
-            if (!HasSubscription) throw new InvalidOperationException("还没有导入订阅");
+            if (!HasSource)
+                throw new InvalidOperationException(CurrentBackend == Backend.Warp
+                    ? "免费线路组件未安装，请到设置页点「安装内核」"
+                    : "还没有导入订阅");
 
             Stop();
-            WriteConfig(tun, global, selected);
-
-            var psi = new ProcessStartInfo(CorePath, "-d \"" + Dir + "\" -f \"" + ConfigPath + "\"");
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            psi.WorkingDirectory = Dir;
-            psi.RedirectStandardOutput = true;
-            psi.RedirectStandardError = true;
-            try { psi.EnvironmentVariables.Remove("HTTP_PROXY"); } catch { }
-            try { psi.EnvironmentVariables.Remove("HTTPS_PROXY"); } catch { }
-            try { psi.EnvironmentVariables.Remove("ALL_PROXY"); } catch { }
-
-            var process = new Process();
-            process.StartInfo = psi;
-            process.OutputDataReceived += (s, e) => AppendCoreLog(e.Data);
-            process.ErrorDataReceived += (s, e) => AppendCoreLog(e.Data);
-            process.Start();
-            process.BeginOutputReadLine();
-            process.BeginErrorReadLine();
-
-            lock (Gate) _process = process;
-
-            if (!WaitReady(20000))
+            try
             {
-                string tail = ReadCoreLogTail();
+                if (CurrentBackend == Backend.Warp) StartWarp();
+                WriteConfig(tun, global, selected);
+
+                var psi = new ProcessStartInfo(CorePath, "-d \"" + Dir + "\" -f \"" + ConfigPath + "\"");
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.WorkingDirectory = Dir;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                ClearProxyEnv(psi);
+
+                var process = new Process();
+                process.StartInfo = psi;
+                process.OutputDataReceived += (s, e) => AppendCoreLog(e.Data);
+                process.ErrorDataReceived += (s, e) => AppendCoreLog(e.Data);
+                process.Start();
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
+
+                lock (Gate) _process = process;
+
+                if (!WaitReady(20000))
+                {
+                    string tail = ReadCoreLogTail();
+                    throw new InvalidOperationException("内核启动失败" + (string.IsNullOrEmpty(tail) ? "" : "：" + tail));
+                }
+            }
+            catch
+            {
                 Stop();
-                throw new InvalidOperationException("内核启动失败" + (string.IsNullOrEmpty(tail) ? "" : "：" + tail));
+                throw;
             }
 
             if (!string.IsNullOrEmpty(selected))
             {
                 try { SelectProxy(selected); } catch { }
             }
-            Log.Info("mihomo 启动 tun=" + tun + " mode=" + (global ? "global" : "rule"));
+            Log.Info("mihomo 启动 tun=" + tun + " mode=" + (global ? "global" : "rule") + " backend=" + CurrentBackend);
         }
 
         public static void Stop()
@@ -496,20 +774,23 @@ namespace Huayi.Core
                 process = _process;
                 _process = null;
             }
-            if (process == null) return;
-            try
+            if (process != null)
             {
-                if (!process.HasExited)
+                try
                 {
-                    process.Kill();
-                    process.WaitForExit(6000);
+                    if (!process.HasExited)
+                    {
+                        process.Kill();
+                        process.WaitForExit(6000);
+                    }
                 }
+                catch (Exception ex)
+                {
+                    Log.Warn("停止内核失败 :: " + ex.Message);
+                }
+                Log.Info("mihomo 已停止");
             }
-            catch (Exception ex)
-            {
-                Log.Warn("停止内核失败 :: " + ex.Message);
-            }
-            Log.Info("mihomo 已停止");
+            StopWarp();
         }
 
         public static void RestartIfRunning(bool tun, bool global, string selected)
@@ -606,12 +887,14 @@ namespace Huayi.Core
                 string type = Json.Str(item, "type");
                 if (IsGroupType(type)) continue;
 
+                bool isWarp = CurrentBackend == Backend.Warp &&
+                              string.Equals(pair.Key, WarpProxyName, StringComparison.Ordinal);
                 result.Add(new Node
                 {
                     Id = "sub:" + pair.Key,
                     Name = pair.Key,
-                    Endpoint = string.IsNullOrEmpty(type) ? "订阅节点" : "订阅 · " + type,
-                    Source = NodeSource.Subscription
+                    Endpoint = isWarp ? "免费 · MASQUE" : (string.IsNullOrEmpty(type) ? "订阅节点" : "订阅 · " + type),
+                    Source = isWarp ? NodeSource.Warp : NodeSource.Subscription
                 });
             }
 

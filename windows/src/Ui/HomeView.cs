@@ -263,10 +263,10 @@ namespace Huayi.Ui
                     Prompt.Elevate();
                     return;
                 }
-                if (!Engine.Installed)
+                if (!Engine.Installed || !Engine.WarpInstalled)
                 {
                     var result = MessageBox.Show(
-                        "还没有安装 mihomo 内核，是否现在下载并安装？\r\n下载约 21 MB。",
+                        "还没有装好连接内核（mihomo + 免费线路组件），是否现在下载？\r\n共约 34 MB。",
                         "花意加速器", MessageBoxButtons.OKCancel, MessageBoxIcon.Information);
                     if (result == DialogResult.OK) Prompt.InstallKernel();
                     return;

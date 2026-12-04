@@ -64,4 +64,4 @@ if ($LASTEXITCODE -ne 0) { throw '主程序编译失败。' }
 Get-Item "$build\HuayiAccelerator.exe" | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize
 Write-Host ''
 Write-Host ('构建完成 -> ' + "$build\HuayiAccelerator.exe") -ForegroundColor Green
-Write-Host '首次连接前请：1) 设置页点「安装内核」装 WireGuard；2) 点「以管理员重启」。'
+Write-Host '首次连接前请：1) 设置页点「安装内核」（mihomo + 免费线路）；2) 点「以管理员重启」。'

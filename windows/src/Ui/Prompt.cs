@@ -28,9 +28,9 @@ namespace Huayi.Ui
 
         public static void InstallKernel()
         {
-            if (Engine.Installed)
+            if (Engine.Installed && Engine.WarpInstalled)
             {
-                MessageBox.Show("mihomo 内核已安装。", "花意加速器", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("mihomo 内核与免费线路都已安装。", "花意加速器", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             if (!Engine.IsElevated)
@@ -41,13 +41,19 @@ namespace Huayi.Ui
 
             Exception error = null;
             bool ok = false;
-            using (var dialog = new ProgressDialog("正在下载并安装 mihomo 内核", "首次安装约 21 MB，可能需要几分钟"))
+            using (var dialog = new ProgressDialog("正在下载并安装内核", "mihomo 约 21 MB，免费线路组件约 13 MB"))
             {
                 var thread = new Thread(() =>
                 {
                     try
                     {
-                        ok = Engine.TryInstall(message => dialog.SetMessage(message));
+                        ok = Engine.TryInstall(message => dialog.SetMessage(message))
+                             && Engine.TryInstallWarp(message => dialog.SetMessage(message));
+                        if (ok)
+                        {
+                            Engine.EnsureWarpAccount(message => dialog.SetMessage(message));
+                            Engine.UseWarp();
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -66,7 +72,8 @@ namespace Huayi.Ui
 
             if (ok)
             {
-                MessageBox.Show("mihomo 内核安装完成。\r\n接下来到设置页填入订阅链接即可连接。", "花意加速器",
+                MessageBox.Show("内核安装完成，免费线路已就绪。\r\n" +
+                                "点「以管理员重启」后即可连接；也可以到设置页填入自己的订阅。", "花意加速器",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             else

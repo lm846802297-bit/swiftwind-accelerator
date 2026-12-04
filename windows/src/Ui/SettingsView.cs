@@ -32,16 +32,27 @@ namespace Huayi.Ui
             float y = _area.Y - _scroll;
             float rowW = _area.Width;
 
-            // 订阅
-            y = Group(g, "订阅", y);
-            y = ActionRow(g, new RectangleF(_area.X, y, rowW, Theme.Px(64)), "订阅链接",
-                Engine.HasSubscription
-                    ? "已导入 " + Engine.NodeCount + " 个节点 · " + (Engine.SubscriptionFromFile ? "本地 YAML" : Tidy(Engine.SubscriptionUrl))
-                    : "粘贴服务商提供的 Clash 订阅链接或 YAML",
-                Engine.HasSubscription ? "更换" : "填入链接", false, "set.sub");
+            // 线路来源
+            y = Group(g, "线路来源", y);
+            bool warpActive = Engine.CurrentBackend == Engine.Backend.Warp;
+            y = ActionRow(g, new RectangleF(_area.X, y, rowW, Theme.Px(64)),
+                "免费线路 · WARP",
+                !Engine.WarpInstalled
+                    ? "自带免费线路，不需要订阅（MASQUE over TCP）"
+                    : (warpActive ? "使用中 · 无需订阅 · 延迟偏高但国内可用" : "已就绪 · 点右侧切换过来"),
+                !Engine.WarpInstalled ? "安装" : (warpActive ? "使用中" : "切换"),
+                warpActive, "set.warp");
             y += Theme.Px(8);
-            y = ActionRow(g, new RectangleF(_area.X, y, rowW, Theme.Px(64)), "刷新节点",
-                "重新拉取订阅并更新节点列表", "立即刷新", false, "set.subrefresh");
+            bool subActive = Engine.CurrentBackend == Engine.Backend.Subscription;
+            y = ActionRow(g, new RectangleF(_area.X, y, rowW, Theme.Px(64)), "我的订阅",
+                Engine.HasSubscription
+                    ? "已导入 " + Engine.NodeCount + " 个节点 · " +
+                      (Engine.SubscriptionFromFile ? "本地 YAML" : Tidy(Engine.SubscriptionUrl))
+                    : "有服务商的话，粘贴 Clash 订阅链接或 YAML",
+                Engine.HasSubscription ? "更换" : "填入链接", subActive && Engine.HasSubscription, "set.sub");
+            y += Theme.Px(8);
+            y = ActionRow(g, new RectangleF(_area.X, y, rowW, Theme.Px(64)), "刷新线路",
+                "重新拉取订阅 / 重连内核，刷新节点列表", "立即刷新", false, "set.subrefresh");
             y += Theme.Px(14);
 
             // 连接方式
@@ -62,9 +73,12 @@ namespace Huayi.Ui
 
             // 内核
             y = Group(g, "连接内核", y);
-            y = ActionRow(g, new RectangleF(_area.X, y, rowW, Theme.Px(64)), "mihomo 内核",
-                Engine.Installed ? "已安装 · v1.19.34" : "未安装，连接前需要先安装（约 21 MB）",
-                Engine.Installed ? "已就绪" : "安装内核", Engine.Installed, "set.kernel");
+            y = ActionRow(g, new RectangleF(_area.X, y, rowW, Theme.Px(64)), "连接内核",
+                Engine.Installed && Engine.WarpInstalled
+                    ? "mihomo v1.19.34 · usque v4.2.1（MASQUE）"
+                    : "未安装完整，连接前需要先安装（约 34 MB）",
+                Engine.Installed && Engine.WarpInstalled ? "已就绪" : "安装内核",
+                Engine.Installed && Engine.WarpInstalled, "set.kernel");
             y += Theme.Px(14);
 
             // 权限
@@ -227,6 +241,14 @@ namespace Huayi.Ui
             if (hot.Id == "set.smart") { C.SetSmartMode(true); return; }
             if (hot.Id == "set.global") { C.SetSmartMode(false); return; }
             if (hot.Id == "set.autoswitch") { C.AutoSwitch = !C.AutoSwitch; C.Save(); C.Notify(); return; }
+            if (hot.Id == "set.warp")
+            {
+                if (!Engine.WarpInstalled) { Prompt.InstallKernel(); return; }
+                if (Engine.CurrentBackend == Engine.Backend.Warp) return;
+                Engine.UseWarp();
+                C.RefreshSubscriptionAsync();
+                return;
+            }
             if (hot.Id == "set.sub")
             {
                 string text = Prompt.AskSubscription(Engine.SubscriptionFromFile ? "" : Engine.SubscriptionUrl);
@@ -240,7 +262,7 @@ namespace Huayi.Ui
             if (hot.Id == "set.subrefresh") { C.RefreshSubscriptionAsync(); return; }
             if (hot.Id == "set.kernel")
             {
-                if (Engine.Installed)
+                if (Engine.Installed && Engine.WarpInstalled)
                 {
                     Prompt.OpenFolder(Engine.Dir);
                 }

@@ -24,7 +24,7 @@ namespace Huayi.Ui
 
             Theme.Text(g, "线路", Theme.F(19f, true), Theme.TextPri,
                 new RectangleF(pad, Theme.Px(12), Theme.Px(240), Theme.Px(30)));
-            Theme.Text(g, "订阅节点 · 体检通过内核实测延迟", Theme.F(9.5f, false),
+            Theme.Text(g, Engine.CurrentBackend == Engine.Backend.Warp ? "免费线路 · 体检通过内核实测延迟" : "订阅节点 · 体检通过内核实测延迟", Theme.F(9.5f, false),
                 Color.FromArgb(0x99, 0xB8, 0x9B, 0xAD),
                 new RectangleF(pad, Theme.Px(40), Theme.Px(420), Theme.Px(18)));
 
@@ -37,7 +37,7 @@ namespace Huayi.Ui
             var import = new RectangleF(refresh.X - gap - bw, by, bw, bh);
 
             Draw.GhostButton(g, import, "填入订阅", HoverId == "node.import", false);
-            Draw.GhostButton(g, refresh, "更新订阅", HoverId == "node.refresh", false);
+            Draw.GhostButton(g, refresh, "刷新线路", HoverId == "node.refresh", false);
             Draw.GhostButton(g, probe, C.Probing ? "取消体检" : "一键体检", HoverId == "node.probe", C.Probing);
             Add("node.import", import);
             Add("node.refresh", refresh);
@@ -65,7 +65,7 @@ namespace Huayi.Ui
                 Draw.Card(g, _listArea, false, 16f);
                 Theme.Text(g, "还没有线路", Theme.F(13f, true), Theme.TextPri,
                     new RectangleF(_listArea.X, _listArea.Y + _listArea.Height / 2 - Theme.Px(24), _listArea.Width, Theme.Px(24)), StringAlignment.Center);
-                Theme.Text(g, "点击「填入订阅」导入服务商节点", Theme.F(10f, false),
+                Theme.Text(g, "免费线路已内置；也可以点「填入订阅」换成自己的节点", Theme.F(10f, false),
                     Color.FromArgb(0x99, 0xB8, 0x9B, 0xAD),
                     new RectangleF(_listArea.X, _listArea.Y + _listArea.Height / 2 + Theme.Px(4), _listArea.Width, Theme.Px(20)), StringAlignment.Center);
                 return;

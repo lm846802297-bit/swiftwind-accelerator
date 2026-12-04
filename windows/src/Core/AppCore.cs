@@ -155,9 +155,12 @@ namespace Huayi.Core
         public void EnsureNodesAsync()
         {
             if (!Engine.Installed) return;
-            if (!Engine.HasSubscription)
+            if (!Engine.HasSource)
             {
-                if (Nodes.Count == 0) SetStatus("未连接", "请先到设置页填入订阅链接");
+                if (Nodes.Count == 0)
+                    SetStatus("未连接", Engine.CurrentBackend == Engine.Backend.Warp
+                        ? "请先到设置页点「安装内核」获取免费线路"
+                        : "请先到设置页填入订阅链接");
                 return;
             }
 
@@ -204,8 +207,16 @@ namespace Huayi.Core
             {
                 try
                 {
-                    BusyText = "正在更新订阅…";
+                    BusyText = "正在更新线路…";
                     Notify();
+                    if (Engine.CurrentBackend == Engine.Backend.Warp)
+                    {
+                        LoadNodesFromEngine(true);
+                        BusyText = null;
+                        ProbeText = "免费线路已就绪";
+                        Notify();
+                        return;
+                    }
                     if (string.IsNullOrEmpty(Engine.SubscriptionUrl))
                         throw new InvalidOperationException("还没有填写订阅链接");
 
@@ -301,7 +312,9 @@ namespace Huayi.Core
                         ProbeText = "正在体检 " + (ProbeDone + 1) + "/" + ProbeTotal + " · " + node.Name;
                         Notify();
 
-                        int delay = Engine.Delay(node.Id, 4000);
+                        // 免费线路要现场建 MASQUE 隧道，第一次握手慢，多给点时间。
+                        int timeout = Engine.CurrentBackend == Engine.Backend.Warp ? 15000 : 4000;
+                        int delay = Engine.Delay(node.Id, timeout);
                         node.ProbedAt = DateTime.Now;
                         node.LatencyMs = delay;
                         node.Reachable = delay > 0;
@@ -375,10 +388,13 @@ namespace Huayi.Core
                 SetStatus("需要管理员权限", "点击此处以管理员身份重启");
                 return;
             }
-            if (!Engine.HasSubscription)
+            if (!Engine.HasSource)
             {
                 Volatile.Write(ref _busy, 0);
-                SetStatus("还没有订阅", "请到设置页填入订阅链接");
+                SetStatus(Engine.CurrentBackend == Engine.Backend.Warp ? "缺少免费线路" : "还没有订阅",
+                    Engine.CurrentBackend == Engine.Backend.Warp
+                        ? "请到设置页点「安装内核」获取免费线路"
+                        : "请到设置页填入订阅链接");
                 return;
             }
 
@@ -485,7 +501,8 @@ namespace Huayi.Core
             Engine.Start(true, !SmartMode, node.Id);
 
             // 真实数据面校验：请求 Cloudflare trace，出口 IP 变了才认为连通。
-            DateTime deadline = DateTime.Now.AddSeconds(15);
+            // 免费线路（MASQUE）冷启动要 5–10 秒，留够窗口。
+            DateTime deadline = DateTime.Now.AddSeconds(30);
             Exception last = null;
             while (DateTime.Now < deadline)
             {
@@ -525,7 +542,9 @@ namespace Huayi.Core
         {
             string message = last == null ? "" : last.Message;
             if (message.IndexOf("出口未切换", StringComparison.Ordinal) >= 0)
-                return "节点没有生效：请检查订阅是否过期，或换一个节点再试";
+                return Engine.CurrentBackend == Engine.Backend.Warp
+                    ? "免费线路没有生效：稍等几秒再试一次，或在设置页换用订阅"
+                    : "节点没有生效：请检查订阅是否过期，或换一个节点再试";
             if (message.IndexOf("内核启动失败", StringComparison.Ordinal) >= 0)
                 return Short(message);
             if (message.IndexOf("TUN", StringComparison.Ordinal) >= 0)
